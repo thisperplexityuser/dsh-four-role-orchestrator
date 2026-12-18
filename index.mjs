@@ -1,0 +1,1085 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { randomUUID } from 'node:crypto'
+
+export const name = 'four-role-orchestrator'
+export const inject = ['agents', 'subagents', 'approval', 'llm', 'connection']
+
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(DSH_HOME, 'four-role-state')
+const SCHEMA_VERSION = 2
+const MAIN_PRESET = 'four-role-main'
+
+function readPrompt(name) {
+  try {
+    return fs.readFileSync(new URL('./prompts/' + name, import.meta.url), 'utf8').trim() + '\n'
+  } catch (error) {
+    return ''
+  }
+}
+
+const ENGINEER_PROMPT = readPrompt('engineer.txt')
+const SHRINK_PROMPT = readPrompt('shrink.txt')
+
+function ensureDir() { fs.mkdirSync(STATE_DIR, { recursive: true }) }
+function statePath(sid) { return path.join(STATE_DIR, sid + '.json') }
+const stateCache = new Map()
+function loadState(sid) {
+  if (stateCache.has(sid)) return stateCache.get(sid)
+  try {
+    const v = JSON.parse(fs.readFileSync(statePath(sid), 'utf8'))
+    stateCache.set(sid, v)
+    return v
+  } catch { return null }
+}
+function saveState(sid, st) {
+  ensureDir()
+  stateCache.set(sid, st)
+  const f = statePath(sid)
+  const tmp = f + '.tmp-' + process.pid + '-' + Date.now()
+  fs.writeFileSync(tmp, JSON.stringify(st, null, 2))
+  fs.renameSync(tmp, f)
+}
+
+function textOf(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  return blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
+}
+function messageText(m) { return textOf(m && m.content) }
+function allText(m) {
+  if (!m) return ''
+  if (typeof m.content === 'string') return m.content
+  return messageText(m)
+}
+function makeUserMessage(text) {
+  return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
+}
+function makeAssistantMessage(text) {
+  return { id: randomUUID(), role: 'assistant', content: [{ type: 'text', text }] }
+}
+function makeNoticeMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'runtime-context', form: 'notice', summary: text.slice(0, 120) },
+  }
+}
+function trunc(s, n) {
+  const t = String(s ?? '')
+  return t.length > n ? t.slice(0, n - 1) + '…' : t
+}
+function isInternalUserText(text) {
+  const x = String(text || '').trimStart()
+  return x.startsWith('[four-role') || x.startsWith('[درون‌سیستمی]')
+}
+
+function freshState(sid) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    userSessionId: sid,
+    preset: MAIN_PRESET,
+    phase: 'idle',
+    taskId: null,
+    originalPrompt: '',
+    startedAt: null,
+    finishedAt: null,
+    steers: [],
+    seenUserIds: [],
+    engineerReport: '',
+    engineerTurnEndReason: null,
+    stopped: null,
+    verdict: '',
+    toolCalls: 0,
+    lastTool: null,
+    bundleText: '',
+    internalNoticeIds: [],
+    triggerId: null,
+    shrinkMsgIds: [],
+    lastShrinkText: '',
+    numericWarnings: [],
+    shrinkStartedAt: null,
+    lastInterrupted: null,
+    pendingUserPrompts: [],
+    verifierChildId: null,
+    verifierStartedAt: null,
+    verifierFinishedAt: null,
+    verifierRunId: null,
+    verifierInterrupted: false,
+    verifierStopVerdict: '',
+    digest: defaultDigest(),
+    capHit: null,
+    narratorFeed: [],
+    memoryBriefing: '',
+  }
+}
+
+function toLatinDigits(s) {
+  const fa = '۰۱۲۳۴۵۶۷۸۹'
+  const ar = '٠١٢٣٤٥٦٧٨٩'
+  let out = ''
+  for (const ch of String(s || '')) {
+    const i = fa.indexOf(ch)
+    const j = ar.indexOf(ch)
+    out += i >= 0 ? String(i) : j >= 0 ? String(j) : ch
+  }
+  return out
+}
+function normalizeNumText(s) {
+  let t = toLatinDigits(s)
+  t = t.replace(/(\d)[,٬](\d{3})(?!\d)/g, '$1$2')
+  t = t.replace(/٫/g, '.')
+  return t
+}
+function checkNumericFidelity(st) {
+  const ans = normalizeNumText(st.lastShrinkText || '')
+  if (!ans) return []
+  const allowText = normalizeNumText([
+    st.originalPrompt || '',
+    (st.steers || []).map((x) => x.text || '').join('\n'),
+    st.engineerReport || '',
+    st.verdict || '',
+  ].join('\n'))
+  const allowNums = []
+  for (const m of allowText.matchAll(/\d+(?:\.\d+)?/g)) allowNums.push(Number(m[0]))
+  const warnings = []
+  const re = /\d+(?:\.\d+)?/g
+  let m
+  while ((m = re.exec(ans))) {
+    const raw = m[0]
+    const idx = m.index
+    const after = ans.slice(idx + raw.length, idx + raw.length + 12)
+    const isPct = /^\s*(%|٪|درصد)/.test(after)
+    const single = raw.replace('.', '').length === 1
+    if (single && !isPct) continue
+    const num = Number(raw)
+    const win = ans.slice(Math.max(0, idx - 40), idx + raw.length + 40)
+    const cue = /(حدود|تقریب|نزدیک|≈|~|about|around|roughly|almost)/i.test(win)
+    const exact = allowNums.some((a) => Math.abs(a - num) < 1e-9)
+    const tolerance = cue && allowNums.some((a) => Math.abs(a - num) <= 3)
+    if (!exact && !tolerance) warnings.push(raw + (isPct ? '%' : ''))
+  }
+  return [...new Set(warnings)]
+}
+
+function defaultDigest() {
+  return {
+    steps: [],
+    stepCount: 0,
+    tokens: 0,
+    logCount: 0,
+    logs: [],
+    lastNarratorLogCount: 0,
+    lastNarratorAt: 0,
+    loopFlag: false,
+    narratorHistory: [],
+    narratorInFlight: false,
+  }
+}
+function ensureDigest(st) {
+  if (!st.digest) st.digest = defaultDigest()
+  if (!st.digest.steps) st.digest.steps = []
+  if (!st.digest.narratorHistory) st.digest.narratorHistory = []
+  if (typeof st.digest.logCount !== 'number') st.digest.logCount = 0
+  if (!Array.isArray(st.digest.logs)) st.digest.logs = []
+  if (typeof st.digest.lastNarratorLogCount !== 'number') st.digest.lastNarratorLogCount = 0
+  return st.digest
+}
+
+function phaseNotice(st) {
+  if (st.stopRequestedAt) return NARRATOR_PREFIX + 'درخواست توقف به مهندس فرستاده شد.'
+  if (st.capHit) return NARRATOR_PREFIX + 'سقف مصرف یا گام پر شد؛ مهندس متوقف شد.'
+  if (st.phase === 'engineer') return NARRATOR_PREFIX + 'تسک به مهندس سپرده شد؛ منتظر گزارش پایانی هستم.'
+  if (st.phase === 'verifier') return NARRATOR_PREFIX + 'کار مهندس تمام شد؛ بازرس در حال بررسی است.'
+  return NARRATOR_PREFIX + 'در حال کار…'
+}
+
+function syntheticStream(text) {
+  return (async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+}
+
+function digestText(st, maxChars) {
+  const d = st.digest || defaultDigest()
+  const now = Date.now()
+  const head = [
+    `وظیفه: ${trunc(st.originalPrompt, 400)}`,
+    `بازه سپری‌شده: ${Math.round((now - st.startedAt) / 1000)} ثانیه؛ گام‌ها: ${d.stepCount}؛ مصرف توکن: ${d.tokens}`,
+    d.loopFlag ? 'هشدار: تکرار/لوپ تشخیص داده شد.' : '',
+    st.capHit ? `هشدار: سقف خورد (${JSON.stringify(st.capHit)}).` : '',
+  ].filter(Boolean).join('\n')
+  const lines = d.steps.slice(-15).map((e) => {
+    return [
+      `#${e.n}`,
+      `${e.tool}`,
+      trunc(e.args, 140),
+      e.ok ? 'موفق' : 'خطا',
+      e.ms != null ? `${e.ms}ms` : '',
+      trunc(e.out, 180),
+      e.tokens ? `${e.tokens}tok` : '',
+    ].filter(Boolean).join(' | ')
+  })
+  const logLines = (d.logs || []).slice(-24).map((l) => {
+    const tag = l.kind === 'think' ? 'فکر' : l.kind === 'text' ? 'متن' : 'ابزار'
+    const name = l.tool ? ' ' + l.tool : ''
+    const body = l.kind === 'tool'
+      ? [trunc(l.args, 180), l.ok === false ? 'خطا' : (l.ok === true ? 'موفق' : ''), trunc(l.out, 220)].filter(Boolean).join(' | ')
+      : trunc(l.text || '', 500)
+    return trunc(`[${l.n}] ${tag}${name}: ${body}`, 780)
+  })
+  const hist = (d.narratorHistory || []).slice(-3).join('\n')
+  let out = head
+  if (logLines.length) out += '\n--- خطوط اخیر نمایش‌داده‌شده به کاربر ---\n' + logLines.join('\n')
+  if (lines.length) out += '\n--- گام‌های اخیر ---\n' + lines.join('\n')
+  if (hist) out += '\n--- خطوط اخیر راوی ---\n' + hist
+  if (out.length > maxChars) out = out.slice(0, maxChars)
+  return out
+}
+
+
+function readMemoryBriefing(memDir, maxChars) {
+  try {
+    const dir = path.join(memDir, 'topics')
+    if (!fs.existsSync(dir)) return ''
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort()
+    const parts = []
+    for (const f of files) {
+      const raw = fs.readFileSync(path.join(dir, f), 'utf8').replace(/\r/g, '')
+      const blocks = raw.split(/\n(?=##\s)/)
+      for (const b of blocks) {
+        const t = b.trim()
+        if (!t.startsWith('##')) continue
+        if (!/status:\s*active/.test(t)) continue
+        parts.push('[' + f + '] ' + trunc(t, 500))
+      }
+    }
+    return trunc(parts.join('\n'), maxChars)
+  } catch { return '' }
+}
+
+
+export function apply(ctx, config = {}) {
+  const phaseByAgent = new Map()
+  const reentry = new Set()
+  const verifierTimeoutMs = Number(config?.verifierTimeoutMs ?? 150000)
+  const maxTokens = Number(config?.maxTokens ?? 200000000)
+  const maxSteps = Number(config?.maxSteps ?? 60)
+  const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
+  const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 25000)
+  const digestChars = Number(config?.digestChars ?? 9000)
+  const secPairs = Number(config?.secPairs ?? 10)
+  const secIdleMs = Number(config?.secIdleMs ?? 7200000)
+  const secMaxChars = Number(config?.secMaxChars ?? 12000)
+  const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
+  const memDir = config?.memDir ?? path.join(DSH_HOME, 'memory')
+  const pendingCall = new Map()
+
+  const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
+
+  function logWarn(message) {
+    try { ctx.logger?.warn?.('four-role: ' + message) } catch {}
+  }
+
+  function narratorSnapshot(request) {
+    let sid = ''
+    try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) {
+      return { ok: false, error: 'invalid sessionId' }
+    }
+    const agent = ctx.agents.get(sid)
+    const st = loadState(sid)
+    const isFourRole = !!(agent && isMain(agent)) || !!(st && st.schemaVersion === SCHEMA_VERSION && st.preset === MAIN_PRESET)
+    const d = (st && st.digest) || {}
+    const feed = Array.isArray(st && st.narratorFeed)
+      ? st.narratorFeed.slice(-50).map((x) => ({ id: x.id, at: x.at, text: String(x.text || '') }))
+      : []
+    const last = feed[feed.length - 1]
+    const revision = [feed.length, last ? last.at : 0, d.logCount || 0, d.tokens || 0, st && st.phase || 'idle', st && st.capHit && st.capHit.at || 0].join(':')
+    return {
+      ok: true,
+      sessionId: sid,
+      isFourRole,
+      phase: st && st.phase || 'idle',
+      tokens: Number(d.tokens || 0),
+      stepCount: Number(d.stepCount || 0),
+      maxSteps: Number(maxSteps || 0),
+      maxTokens: Number(maxTokens || 0),
+      loopFlag: !!d.loopFlag,
+      capHit: st && st.capHit || null,
+      narratorFeed: feed,
+      revision,
+      updatedAt: Date.now(),
+    }
+  }
+
+  try {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: '/api/four-role/narrator',
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: (request) => {
+        const headers = { 'cache-control': 'no-store' }
+        try {
+          const payload = narratorSnapshot(request)
+          if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+          if (!payload.ok) return Response.json({ ok: false, error: payload.error }, { status: 400, headers })
+          return Response.json(payload, { headers })
+        } catch (error) {
+          logWarn('narrator snapshot failed: ' + String(error))
+          return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
+        }
+      },
+    }), 'four-role: narrator snapshot route')
+  } catch (error) {
+    logWarn('narrator snapshot route failed: ' + String(error))
+  }
+
+  // Boot recovery: an interrupted task never resumes by itself.
+  try {
+    for (const f of fs.readdirSync(STATE_DIR).filter((n) => n.endsWith('.json'))) {
+      const sid = f.slice(0, -5)
+      const st = loadState(sid)
+      if (st && st.schemaVersion === SCHEMA_VERSION && st.phase !== 'idle') {
+        st.lastInterrupted = { phase: st.phase, at: Date.now() }
+        st.phase = 'idle'
+        saveState(sid, st)
+      }
+    }
+  } catch {}
+
+  function applyPhase(agent, phase) {
+    const prev = phaseByAgent.get(agent.id)
+    if (prev) {
+      try { prev.promptDispose?.() } catch {}
+      try { prev.restrictDispose?.() } catch {}
+      try { prev.guardDispose?.() } catch {}
+    }
+    const rec = { phase }
+    if (phase === 'engineer') {
+      // A complete section keeps the main-agent base prompt (whose long
+      // system text stalls the current OmniRoute route when tools are present)
+      // out of the engineer request; tool schemas still come from the preset.
+      rec.promptDispose = agent.ctx.systemPrompt.section({
+        name: 'four-role-persona',
+        order: 10,
+        complete: true,
+        text: ENGINEER_PROMPT,
+      })
+    } else if (phase === 'shrink') {
+      rec.promptDispose = agent.ctx.systemPrompt.section({
+        name: 'four-role-persona',
+        order: 10,
+        complete: true,
+        text: SHRINK_PROMPT,
+      })
+      try {
+        rec.restrictDispose = agent.ctx.tools.restrict({ allow: [] })
+      } catch (error) {
+        logWarn('restrict shrink failed: ' + String(error))
+      }
+      try {
+        rec.guardDispose = agent.ctx.tools.guard((exec) => {
+          if (!exec || !exec.agent) return undefined
+          const current = phaseByAgent.get(exec.agent.id)
+          if (current && current.phase === 'shrink') {
+            return { reason: 'ابزارها در فاز روان‌شناس غیرفعال است.' }
+          }
+          return undefined
+        })
+      } catch (error) {
+        logWarn('guard shrink failed: ' + String(error))
+      }
+    }
+    phaseByAgent.set(agent.id, rec)
+  }
+
+  function disposeAgent(agent) {
+    const prev = phaseByAgent.get(agent.id)
+    if (!prev) return
+    try { prev.promptDispose?.() } catch {}
+    try { prev.restrictDispose?.() } catch {}
+    try { prev.guardDispose?.() } catch {}
+    phaseByAgent.delete(agent.id)
+  }
+
+  function buildBundle(st) {
+    const lines = []
+    lines.push('[درخواست اصلی کاربر]', st.originalPrompt || '')
+    if (st.steers && st.steers.length) {
+      lines.push('', '[پیام‌های میان‌راهی کاربر]')
+      for (const s of st.steers) lines.push('- ' + (s.text || ''))
+    }
+    lines.push('', '[گزارش مهندس]', st.engineerReport || '(گزارش متنی از مهندس ثبت نشد.)')
+    if (st.stopped) lines.push('', '[وضعیت توقف]', 'کار مهندس با درخواست توقف کاربر قطع شد.')
+    if (st.capHit) lines.push('', '[سقف]', 'سقف ' + st.capHit.kind + ' پر شد (مقدار ' + st.capHit.value + ' از ' + st.capHit.limit + ').')
+    if (st.memoryBriefing) lines.push('', '[حافظه]', st.memoryBriefing)
+    lines.push('', '[حکم بازرس]', st.verdict || 'VERIFIER: skipped')
+    lines.push('', '[دستور]', 'تو روان‌شناس این سیستم هستی و پاسخ نهایی را به زبان کاربر و مطابق پرسونای خودت بده. اگر مهندس متوقف شده یا گزارش کامل نیست، صادقانه بگو. لازم نیست دربارهٔ نداشتن ابزار یا «فقط منتقل‌کردن حرف‌های مهندس» حرفی بزنی؛ مستقیم حکم نهایی را بده. هرگز ابزار یا tool call تولید نکن.')
+    return lines.join('\n')
+  }
+
+  function fallbackReport(st) {
+    const parts = ['مهندس گزارش متنی ننوشت.']
+    parts.push(`تعداد فراخوانی ابزارها: ${st.toolCalls || 0}.`)
+    if (st.lastTool) parts.push('آخرین ابزار: ' + (st.lastTool.name || '?') + ' — ' + trunc(st.lastTool.args || '', 300))
+    if (st.stopped) parts.push('کار با درخواست توقف قطع شد.')
+    return parts.join('\n')
+  }
+
+  function buildVerifierPrompt(st) {
+    const lines = []
+    lines.push('[درخواست اصلی کاربر]', st.originalPrompt || '')
+    if (st.steers && st.steers.length) {
+      lines.push('', '[پیام‌های میان‌راهی کاربر]')
+      for (const s of st.steers) lines.push('- ' + (s.text || ''))
+    }
+    lines.push('', '[گزارش مهندس]', st.engineerReport || '(گزارش متنی ثبت نشد.)')
+    lines.push('', '[دستور]', 'تو بازرس این سیستم هستی و ابزارهای تو فقط برای خواندن و بررسی است. هرگز چیزی ننویس، فایل نساز یا تغییر نده. ادعاهای گزارش مهندس را با مدارک واقعی بسنج؛ اگر لازم شد فایل‌ها را بخوان یا با دستورهای فقط‌خواندنی بررسی کن.')
+    lines.push('در پایان فقط این قالب را بنویس:', 'VERDICT: ACCEPT یا REJECT یا INCONCLUSIVE', 'REASON: یک تا سه جمله')
+    return lines.join('\n')
+  }
+
+  async function runVerifier(agent, st) {
+    const sid = agent.id
+    let timer = null
+    let activation = null
+    try {
+      const prompt = buildVerifierPrompt(st)
+      const ac = new AbortController()
+      activation = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: agent,
+        prompt: [{ type: 'text', text: prompt }],
+        agentPreset: 'verifier',
+        label: 'verifier',
+        delivery: 'caller',
+        signal: ac.signal,
+      })
+      st.verifierChildId = activation.childId
+      saveState(sid, st)
+      const child = ctx.agents.get(activation.childId)
+      if (child) {
+        try { ctx.approval.setPolicy(child, 'never') } catch (error) { logWarn('verifier approval: ' + String(error)) }
+        try { child.session.append('sandbox/mode', { mode: 'read-only' }) } catch (error) { logWarn('verifier sandbox: ' + String(error)) }
+      }
+      const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ __timeout: true }), verifierTimeoutMs)
+      })
+      const result = await Promise.race([resultPromise, timeoutPromise])
+      if (result && result.__timeout) {
+        try { ctx.subagents.interrupt(activation.childId, { kind: 'user' }) } catch {}
+        try { activation.dispose?.() } catch {}
+        return 'VERIFIER: timeout'
+      }
+      if (result && result.__error) return 'VERIFIER: error ' + String(result.__error)
+      const text = (textOf(result && result.output) || '').trim()
+      if (!text) return 'VERIFIER: empty (' + String((result && result.stopReason) || 'unknown') + ')'
+      return text
+    } catch (error) {
+      return 'VERIFIER: error ' + String(error)
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  function startVerifier(agent, st) {
+    const sid = agent.id
+    st.phase = 'verifier'
+    st.verifierStartedAt = Date.now()
+    st.verifierFinishedAt = null
+    st.verifierChildId = null
+    st.verifierInterrupted = false
+    st.verifierStopVerdict = ''
+    st.verifierRunId = randomUUID()
+    st.verdict = ''
+    saveState(sid, st)
+    const runId = st.verifierRunId
+    void runVerifier(agent, st).then((verdict) => {
+      const cur = loadState(sid)
+      if (!cur || cur.phase !== 'verifier' || cur.verifierRunId !== runId) return
+      cur.verifierChildId = null
+      cur.verifierFinishedAt = Date.now()
+      if (cur.verifierInterrupted) verdict = cur.verifierStopVerdict || 'VERIFIER: skipped (stopped by user)'
+      cur.verdict = String(verdict || '').trim() || 'VERIFIER: unavailable'
+      saveState(sid, cur)
+      startShrink(agent, cur, cur.verdict)
+    }).catch((error) => {
+      const cur = loadState(sid)
+      if (!cur || cur.phase !== 'verifier' || cur.verifierRunId !== runId) return
+      cur.verifierChildId = null
+      cur.verifierFinishedAt = Date.now()
+      cur.verdict = 'VERIFIER: error ' + String(error)
+      saveState(sid, cur)
+      startShrink(agent, cur, cur.verdict)
+    })
+  }
+
+  function startShrink(agent, st, verdict) {
+    const sid = agent.id
+    st.phase = 'shrink'
+    st.verdict = verdict || (st.stopped ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped')
+    st.bundleText = buildBundle(st)
+    st.shrinkStartedAt = Date.now()
+    st.triggerId = null
+    saveState(sid, st)
+    applyPhase(agent, 'shrink')
+    const notice = makeNoticeMessage('[درون‌سیستمی] نوبت روان‌شناس')
+    const trigger = makeUserMessage('[four-role phase trigger]')
+    st.internalNoticeIds = [...(st.internalNoticeIds || []), notice.id]
+    st.triggerId = trigger.id
+    saveState(sid, st)
+    // The turn/end event fires while the driver still owns the running phase;
+    // queue the wake-up after the driver has become idle.
+    setTimeout(() => {
+      const current = loadState(sid)
+      if (!current || current.phase !== 'shrink') return
+      try { agent.inject(notice) } catch (error) { logWarn('inject shrink notice failed: ' + String(error)) }
+      try { agent.followup(trigger) } catch (error) { logWarn('followup shrink failed: ' + String(error)) }
+    }, 50)
+  }
+
+  ctx.on('agent/created', async ({ agent, source }) => {
+    if (!isMain(agent)) return
+    try { ctx.approval.setPolicy(agent, 'never') } catch (error) { logWarn('approval policy failed: ' + String(error)) }
+    let st = loadState(agent.id)
+    if (!st || st.schemaVersion !== SCHEMA_VERSION) {
+      st = freshState(agent.id)
+      saveState(agent.id, st)
+    } else if (!['idle', 'engineer', 'shrink'].includes(st.phase)) {
+      st.lastInterrupted = { phase: st.phase, at: Date.now() }
+      st.phase = 'idle'
+      saveState(agent.id, st)
+    }
+    applyPhase(agent, st.phase === 'shrink' ? 'shrink' : 'engineer')
+  }, { global: true })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (agent) disposeAgent(agent)
+  }, { global: true })
+
+
+  function maybeCap(agent, st, d) {
+    if (st.capHit) return
+    const hit = d.tokens >= maxTokens
+      ? { kind: 'tokens', value: d.tokens, limit: maxTokens }
+      : d.stepCount >= maxSteps
+        ? { kind: 'steps', value: d.stepCount, limit: maxSteps }
+        : null
+    if (!hit) return
+    st.capHit = { ...hit, at: Date.now() }
+    saveState(agent.id, st)
+    logWarn('cap hit on ' + agent.id + ': ' + JSON.stringify(hit))
+    try {
+      if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'four-role ' + hit.kind + ' cap' })
+    } catch (error) {
+      logWarn('cap cancel failed: ' + String(error))
+    }
+  }
+
+  async function wakeNarrator(st) {
+    const d = ensureDigest(st)
+    const sid = st.userSessionId
+    const agent = ctx.agents.get(sid)
+    if (!agent) { d.narratorInFlight = false; return }
+    const triggeredLogCount = d.logCount || 0
+    d.narratorInFlight = true
+    saveState(sid, st)
+    let timer = null
+    try {
+      const digest = digestText(st, digestChars)
+      const prompt = `[خلاصه وضعیت مهندس]\n${digest}\n\n[دستور]\nتو ناظر این کار هستی. همین الان ۳ خط تازه از افکار یا فراخوانی ابزار یا خروجی مهندس (بر اساس همان چیزی که در رابط کاربری نمایش داده می‌شود) گذشته است. یک پیام فارسی دقیق، روشن و نسبتاً کامل در ۳ تا ۵ جمله بنویس. بگو چه ابزاری اجرا شد، با چه ورودی یا هدفی، نتیجه‌اش چه بود، و الان مهندس مشغول چه کاری است. فقط از اطلاعات همین خلاصه استفاده کن؛ چیزی از خودت اضافه نکن. عدد، مسیر، نام ابزار و خروجی مهم را عیناً نقل کن. هرگز فقط بنویس SILENT؛ همیشه یک گزارش کوتاه اما دقیق بنویس.`
+      const ac = new AbortController()
+      const activation = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: agent,
+        prompt: [{ type: 'text', text: prompt }],
+        agentPreset: 'narrator',
+        label: 'narrator',
+        delivery: 'caller',
+        signal: ac.signal,
+      })
+      const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
+      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMs) })
+      const result = await Promise.race([resultPromise, timeoutPromise])
+      if (!result || result.__timeout) {
+        try { activation.dispose?.() } catch {}
+        d.lastNarratorAt = Date.now()
+        d.lastNarratorLogCount = triggeredLogCount
+        saveState(sid, st)
+        return
+      }
+      if (result.__error) throw result.__error
+      let text = (textOf(result.output) || '').trim()
+      if (!text || /^SILENT/i.test(text) || /سکوت/.test(text)) {
+        d.lastNarratorLogCount = triggeredLogCount
+        d.lastNarratorAt = Date.now()
+        saveState(sid, st)
+        return
+      }
+      if (text.startsWith('[راوی]')) text = text.slice(6).trim()
+      else if (text.startsWith('**راوی**')) text = text.replace(/^\*\*راوی\*\*[:\s]*/, '').trim()
+      if (text) {
+        d.narratorHistory = [...(d.narratorHistory || []), trunc(text, 1200)].slice(-5)
+        st.narratorFeed = [...(st.narratorFeed || []), { id: randomUUID(), at: Date.now(), text }].slice(-50)
+      }
+      d.lastNarratorLogCount = triggeredLogCount
+      d.lastNarratorAt = Date.now()
+      saveState(sid, st)
+    } catch (error) {
+      logWarn('narrator wake: ' + String(error))
+      d.lastNarratorLogCount = triggeredLogCount
+      saveState(sid, st)
+    } finally {
+      if (timer) clearTimeout(timer)
+      d.narratorInFlight = false
+      saveState(sid, st)
+    }
+  }
+
+  const SEC_PATH = path.join(STATE_DIR, 'secretary-state.json')
+  const secRunning = new Set()
+  function loadSec() {
+    try { return JSON.parse(fs.readFileSync(SEC_PATH, 'utf8')) } catch { return { sessions: {} } }
+  }
+  function saveSec(sec) {
+    ensureDir()
+    const tmp = SEC_PATH + '.tmp-' + process.pid + '-' + Date.now()
+    fs.writeFileSync(tmp, JSON.stringify(sec, null, 2))
+    fs.renameSync(tmp, SEC_PATH)
+  }
+  function ensureMemDirs() {
+    fs.mkdirSync(path.join(memDir, 'inbox'), { recursive: true })
+    fs.mkdirSync(path.join(memDir, 'topics'), { recursive: true })
+  }
+  function captureSecretaryEvent(sid, event, st) {
+    if (!event || (event.type !== 'user/message' && event.type !== 'assistant/message')) return
+    const data = event.data || {}
+    let role = null
+    let text = ''
+    if (event.type === 'user/message') {
+      if (!data.source || data.source.kind !== 'user') return
+      const t0 = messageText(data).trim()
+      if (!t0 || isInternalUserText(t0)) return
+      role = 'user'; text = t0
+    } else {
+      if (!st || st.phase !== 'shrink') return
+      const m = textOf(data.message && data.message.content).trim()
+      if (!m) return
+      role = 'assistant'; text = m
+    }
+    const sec = loadSec()
+    const s = sec.sessions[sid] || { pending: [], lastActivityAt: 0, lastRunAt: 0 }
+    const at = event.time || Date.now()
+    if (s.pending.some((p) => p.at === at && p.role === role && p.text === text)) return
+    s.pending.push({ role, text, at })
+    s.lastActivityAt = at
+    sec.sessions[sid] = s
+    saveSec(sec)
+  }
+  function pickPacketEntries(pending) {
+    const out = []
+    let chars = 0
+    for (const e of pending) {
+      const len = (e.text || '').length + 40
+      if (out.length > 0 && chars + len > secMaxChars) break
+      out.push(e)
+      chars += len
+      if ((e.text || '').length > secMaxChars) break
+    }
+    return out.length ? out : pending.slice(0, 1)
+  }
+  function packetText(sid, entries) {
+    const parts = ['# بسته گفتگو', 'session: ' + sid]
+    for (const e of entries) {
+      parts.push(e.role === 'user' ? '## کاربر' : '## دستیار')
+      parts.push(e.text)
+      parts.push('')
+    }
+    return parts.join('\n')
+  }
+  async function maybeSecretary(sid) {
+    if (secRunning.has(sid)) return
+    const agent = ctx.agents.get(sid)
+    if (!agent) return
+    const sec = loadSec()
+    const s = sec.sessions[sid]
+    if (!s || !s.pending || !s.pending.length) return
+    const pairs = s.pending.filter((e) => e.role === 'user').length
+    const idle = Date.now() - (s.lastActivityAt || 0)
+    if (!(pairs >= secPairs || (pairs > 0 && idle >= secIdleMs))) return
+    secRunning.add(sid)
+    try {
+      await runSecretary(agent, sid, s)
+    } catch (error) {
+      logWarn('secretary failed: ' + String(error))
+    } finally {
+      secRunning.delete(sid)
+    }
+  }
+  async function runSecretary(agent, sid, s) {
+    ensureMemDirs()
+    const entries = pickPacketEntries(s.pending)
+    if (!entries.length) return
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const packetName = stamp + '-' + sid.slice(-8) + '.md'
+    const packetPath = path.join(memDir, 'inbox', packetName)
+    fs.writeFileSync(packetPath, packetText(sid, entries))
+    const prompt = '[بسته‌ی گفتگو]\nفایل بسته: ' + packetPath + '\n\n[قوانین دفترچه]\nپوشه‌ی دفترچه: ' + path.join(memDir, 'topics') + '\n- تو منشی حافظه هستی. فایل بسته را بخوان و فقط نکات پایدار گفتگو (تصمیم، ترجیح کاربر، قرارداد، تاریخ مهم) را به دفترچه‌های موضوعی اضافه کن.\n- برای هر موضوع یک فایل با نام کوتاه انگلیسی بساز یا به آن اضافه کن.\n- هرگز چیزی را حذف نکن. اگر نکته‌ی تازه با مورد قبلی تناقض دارد، فقط status: active مورد قبلی را با ابزار ویرایش به status: superseded تغییر بده و سپس مورد تازه را با یک خط supersedes اضافه کن.\n- قالب هر مورد:\n## F-<شماره> | YYYY-MM-DD | status: active\nfact: ...\nsource: ' + packetName + ' | ' + new Date().toISOString() + '\n- در پایان فقط بنویس چه فایل‌هایی را ساخت یا عوض کردی و چند مورد اضافه شد. اگر نکته‌ی پایداری نبود فقط بنویس: هیچ.'
+    let timer = null
+    try {
+      const activation = await ctx.subagents.startActivation({
+        provider: 'spawn',
+        parent: agent,
+        cwd: memDir,
+        prompt: [{ type: 'text', text: prompt }],
+        agentPreset: 'secretary',
+        label: 'secretary',
+        delivery: 'caller',
+        signal: new AbortController().signal,
+      })
+      const child = ctx.agents.get(activation.childId)
+      if (child) {
+        try { ctx.approval.setPolicy(child, 'never') } catch (error) { logWarn('secretary approval: ' + String(error)) }
+        try { child.session.append('sandbox/mode', { mode: 'workspace-write' }) } catch (error) { logWarn('secretary sandbox: ' + String(error)) }
+      }
+      const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
+      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), secTimeoutMs) })
+      const result = await Promise.race([resultPromise, timeoutPromise])
+      if (!result || result.__timeout) { try { activation.dispose?.() } catch {} ; return }
+      if (result.__error) throw result.__error
+      const sec = loadSec()
+      const cur = sec.sessions[sid]
+      if (!cur) return
+      cur.pending = cur.pending.slice(entries.length)
+      cur.lastRunAt = Date.now()
+      cur.lastRunSummary = trunc((textOf(result.output) || '').trim(), 300)
+      sec.sessions[sid] = cur
+      saveSec(sec)
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  function tick() {
+    for (const [sidKey, st0] of stateCache.entries()) {
+      if (!st0 || st0.schemaVersion !== SCHEMA_VERSION) continue
+      if (st0.phase === 'idle') { void maybeSecretary(sidKey); continue }
+      if (st0.phase !== 'engineer') continue
+      const d = ensureDigest(st0)
+      if (d.narratorInFlight) continue
+      if (((d.logCount || 0) - (d.lastNarratorLogCount || 0)) < narratorLogBatch) continue
+      void wakeNarrator(st0)
+    }
+  }
+  const tickTimer = setInterval(() => {
+    try { tick() } catch (error) { logWarn('tick: ' + String(error)) }
+  }, 4000)
+  try { ctx.effect?.(() => () => clearInterval(tickTimer)) } catch {}
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const agent = payload && payload.agent
+    if (!isMain(agent)) return next()
+    const sid = agent.id
+    const st = loadState(sid)
+    const messages = payload.messages || []
+
+    // Our own shrink trigger: strip it, keep the notice so the step has a model call.
+    if (st && st.schemaVersion === SCHEMA_VERSION && st.triggerId && messages.some((m) => m && m.id === st.triggerId)) {
+      const base = await next()
+      if (base.kind === 'enter') {
+        return { ...base, messages: (base.messages || []).filter((m) => !m || m.id !== st.triggerId) }
+      }
+      return base
+    }
+
+    const userMessages = messages.filter((m) => m && m.role === 'user' && m.source && m.source.kind === 'user' && !isInternalUserText(messageText(m)))
+    const userText = userMessages.map(messageText).join('\n\n').trim()
+
+    if (!st || st.schemaVersion !== SCHEMA_VERSION || st.phase === 'idle') {
+      if (!userText) return next()
+      const fresh = freshState(sid)
+      fresh.phase = 'engineer'
+      fresh.taskId = randomUUID()
+      fresh.startedAt = Date.now()
+      fresh.originalPrompt = userText
+      fresh.seenUserIds = userMessages.map((m) => m.id)
+      if (st && st.schemaVersion === SCHEMA_VERSION) {
+        fresh.narratorFeed = Array.isArray(st.narratorFeed) ? st.narratorFeed.slice(-50) : []
+      }
+      fresh.memoryBriefing = readMemoryBriefing(memDir, 4000)
+      saveState(sid, fresh)
+      applyPhase(agent, 'engineer')
+      return next()
+    }
+
+    if (st.phase === 'verifier') {
+      if (userMessages.length) {
+        const texts = userMessages.map(messageText).map((x) => x.trim()).filter(Boolean)
+        const cmd = (texts.join(' ') || '').trim().toLowerCase()
+        if (/^\/(stop|cancel)(\s|$)/i.test(cmd)) {
+          st.stopped = 'user'
+          st.verifierInterrupted = true
+          st.verifierStopVerdict = 'VERIFIER: skipped (stopped by user)'
+          if (st.verifierChildId) {
+            try { ctx.subagents.interrupt(st.verifierChildId, { kind: 'user' }) } catch (error) { logWarn('verifier stop interrupt: ' + String(error)) }
+          }
+          saveState(sid, st)
+          return { kind: 'reject' }
+        }
+        st.pendingUserPrompts = st.pendingUserPrompts || []
+        for (const text of texts) st.pendingUserPrompts.push({ text, at: Date.now() })
+        saveState(sid, st)
+        return { kind: 'reject' }
+      }
+      return next()
+    }
+
+    if (st.phase === 'engineer' && userMessages.length) {
+      let changed = false
+      for (const m of userMessages) {
+        if (!m.id || st.seenUserIds.includes(m.id)) continue
+        st.seenUserIds.push(m.id)
+        st.steers.push({ text: messageText(m), at: Date.now() })
+        changed = true
+      }
+      if (changed) saveState(sid, st)
+    }
+    return next()
+  })
+
+  function filterEngineerMessages(msgs, st) {
+    const skip = new Set([...(st.internalNoticeIds || []), st.triggerId].filter(Boolean))
+    return (msgs || []).filter((m) => !(m && m.id && skip.has(m.id)))
+  }
+
+  function mergeMessages(items) {
+    const out = []
+    for (const item of items) {
+      if (!item || !item.text || !item.text.trim()) continue
+      const role = item.role
+      const last = out[out.length - 1]
+      if (last && last.role === role) {
+        last.text = last.text + '\n\n---\n\n' + item.text
+      } else {
+        out.push({ role, text: item.text })
+      }
+    }
+    return out.map((x) => x.role === 'user' ? makeUserMessage(x.text) : makeAssistantMessage(x.text))
+  }
+
+  function buildShrinkMessages(msgs, st) {
+    const keepShrink = new Set(st.shrinkMsgIds || [])
+    const items = []
+    for (const m of msgs || []) {
+      if (!m || !m.role) continue
+      if (m.role === 'system' || m.role === 'developer') {
+        items.push(m)
+        continue
+      }
+      if (m.role === 'user') {
+        if (!m.source || m.source.kind !== 'user') continue
+        const text = allText(m).trim()
+        if (!text || isInternalUserText(text)) continue
+        items.push({ role: 'user', text })
+      } else if (m.role === 'assistant') {
+        if (!m.id || !keepShrink.has(m.id)) continue
+        const text = allText(m).trim()
+        if (!text) continue
+        items.push({ role: 'assistant', text })
+      }
+    }
+    items.push({ role: 'user', text: st.bundleText || '' })
+    const merged = []
+    for (const item of items) {
+      if (!item) continue
+      if (item.role === 'system' || item.role === 'developer') {
+        merged.push(item)
+        continue
+      }
+      if (!item.text || !item.text.trim()) continue
+      const last = merged[merged.length - 1]
+      if (last && (last.role === 'user' || last.role === 'assistant') && last.role === item.role && typeof last.text === 'string') {
+        last.text = last.text + '\n\n---\n\n' + item.text
+      } else {
+        merged.push({ role: item.role, text: item.text })
+      }
+    }
+    return merged.map((x) => {
+      if (x && (x.role === 'system' || x.role === 'developer')) return x
+      return x.role === 'user' ? makeUserMessage(x.text) : makeAssistantMessage(x.text)
+    })
+  }
+
+  ctx.on('llm/stream', (options, next) => {
+    if (!options || !options.sessionId || options.purpose) return next()
+    const sid = options.sessionId
+    const st = loadState(sid)
+    if (!st || st.schemaVersion !== SCHEMA_VERSION || st.phase === 'idle') return next()
+    if (reentry.has(sid)) return next()
+
+    const msgs = options.messages || []
+    let finalMsgs = msgs
+    if (st.phase === 'engineer') {
+      finalMsgs = filterEngineerMessages(msgs, st)
+      if (finalMsgs.length === msgs.length && finalMsgs.every((m, i) => m === msgs[i])) return next()
+    } else if (st.phase === 'shrink') {
+      finalMsgs = buildShrinkMessages(msgs, st)
+    } else {
+      return next()
+    }
+    if (finalMsgs === msgs) return next()
+    const newOpts = { ...options, messages: finalMsgs }
+    reentry.add(sid)
+    try {
+      return ctx.llm.stream(newOpts)
+    } finally {
+      reentry.delete(sid)
+    }
+  }, { global: true, prepend: true })
+
+  ctx.on('session/event', (session, event) => {
+    if (!session || !session.id || !event) return
+    const agent = ctx.agents.get(session.id)
+    if (!isMain(agent)) return
+    const sid = session.id
+    const st = loadState(sid)
+    if (!st || st.schemaVersion !== SCHEMA_VERSION) return
+    const data = event.data || {}
+
+    if (event.type === 'user/message' || event.type === 'assistant/message') {
+      captureSecretaryEvent(sid, event, st)
+    }
+
+    if (event.type === 'assistant/message' && data.message) {
+      const blocks = Array.isArray(data.message.content) ? data.message.content : []
+      const txt = textOf(blocks).trim()
+      if (st.phase === 'engineer') {
+        const d = ensureDigest(st)
+        const u = data.usage || {}
+        const tok = u.totalTokens ?? ((u.inputTokens || 0) + (u.outputTokens || 0) + (u.cacheReadTokens || 0) + (u.cacheWriteTokens || 0))
+        d.tokens += tok || 0
+        const reasoning = blocks.filter((b) => b && b.type === 'reasoning' && b.text).map((b) => b.text).join('\n')
+        if (reasoning.trim()) {
+          d.logCount = (d.logCount || 0) + 1
+          d.logs = [...(d.logs || []), { n: d.logCount, kind: 'think', text: trunc(reasoning, 900), at: event.time || Date.now() }].slice(-200)
+        }
+        if (txt) {
+          st.engineerReport = txt
+          d.logCount = (d.logCount || 0) + 1
+          d.logs = [...(d.logs || []), { n: d.logCount, kind: 'text', text: trunc(txt, 900), at: event.time || Date.now() }].slice(-200)
+        }
+        saveState(sid, st)
+        maybeCap(agent, st, d)
+      } else if (st.phase === 'shrink') {
+        if (data.message.id && !st.shrinkMsgIds.includes(data.message.id)) st.shrinkMsgIds.push(data.message.id)
+        if (txt) st.lastShrinkText = txt
+        saveState(sid, st)
+      }
+      return
+    }
+
+    if (event.type === 'tool/call' && st.phase === 'engineer') {
+      const d = ensureDigest(st)
+      st.toolCalls = (st.toolCalls || 0) + 1
+      const at = event.time || Date.now()
+      st.lastTool = { name: data.name || '?', args: trunc(String(data.arguments || ''), 300), at }
+      pendingCall.set(data.callId, { name: data.name || '?', args: data.arguments || '', at })
+      d.logCount = (d.logCount || 0) + 1
+      d.logs = [...(d.logs || []), { n: d.logCount, kind: 'tool', callId: data.callId, tool: String(data.name || '?'), args: trunc(String(data.arguments || ''), 300), at, ok: null, out: '', ms: null }].slice(-200)
+      saveState(sid, st)
+      return
+    }
+
+    if (event.type === 'tool/result' && st.phase === 'engineer') {
+      const d = ensureDigest(st)
+      const callId = data.message?.toolCallId || data.callId
+      const p = pendingCall.get(callId)
+      if (callId) pendingCall.delete(callId)
+      const ok = !(data.message?.isError || data.error)
+      const outText = messageText(data.message)
+      const e = {
+        n: d.steps.length + 1,
+        tool: p?.name || '?',
+        args: trunc(p?.args || '', 160),
+        ok,
+        out: trunc(outText, 200),
+        ms: p?.at != null ? Math.max(0, (event.time || Date.now()) - p.at) : null,
+        tokens: null,
+      }
+      d.steps.push(e)
+      if (d.steps.length > 200) d.steps = d.steps.slice(-200)
+      const last3 = d.steps.slice(-3)
+      if (last3.length === 3 && last3.every((x) => x.tool === e.tool && x.args === e.args)) d.loopFlag = true
+      const logs = d.logs || []
+      for (let li = logs.length - 1; li >= 0; li--) {
+        const x = logs[li]
+        if (x.kind !== 'tool') continue
+        if (callId && x.callId && x.callId !== callId) continue
+        x.ok = ok; x.out = trunc(outText, 400); x.ms = e.ms
+        break
+      }
+      saveState(sid, st)
+      return
+    }
+
+    if (event.type === 'step/end' && st.phase === 'engineer') {
+      const d = ensureDigest(st)
+      d.stepCount += 1
+      saveState(sid, st)
+      maybeCap(agent, st, d)
+      return
+    }
+
+    if (event.type !== 'turn/end') return
+    const reason = data.reason || {}
+
+    if (st.phase === 'engineer') {
+      st.engineerTurnEndReason = reason
+      if (reason.kind === 'aborted') st.stopped = reason.reason?.kind || 'user'
+      if (!st.engineerReport) st.engineerReport = fallbackReport(st)
+      saveState(sid, st)
+      if (st.capHit) {
+        startShrink(agent, st, 'VERIFIER: skipped (cap hit: ' + st.capHit.kind + ')')
+      } else if (reason.kind !== 'completed') {
+        startShrink(agent, st, reason.kind === 'aborted' ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped (engineer ' + reason.kind + ')')
+      } else if ((st.toolCalls || 0) === 0) {
+        startShrink(agent, st, 'VERIFIER: skipped (0 tools used)')
+      } else {
+        startVerifier(agent, st)
+      }
+      return
+    }
+
+    if (st.phase === 'shrink') {
+      const warnings = checkNumericFidelity(st)
+      if (warnings.length) {
+        st.numericWarnings = warnings
+        logWarn('numeric warning on ' + sid + ': ' + warnings.join(', '))
+      }
+      st.phase = 'idle'
+      st.finishedAt = Date.now()
+      st.triggerId = null
+      saveState(sid, st)
+      applyPhase(agent, 'engineer')
+      const pending = st.pendingUserPrompts || []
+      if (pending.length) {
+        const next = pending.shift()
+        saveState(sid, st)
+        setTimeout(() => {
+          const cur = loadState(sid)
+          if (!cur || cur.phase !== 'idle') return
+          const ag = ctx.agents.get(sid)
+          if (!ag) return
+          try { ag.followup(makeUserMessage(next.text || '')) } catch (error) { logWarn('pending prompt replay failed: ' + String(error)) }
+        }, 80)
+      }
+    }
+  })
+}

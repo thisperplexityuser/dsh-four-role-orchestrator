@@ -1,0 +1,42 @@
+{
+  "name": "dsh-four-role-orchestrator",
+  "version": "0.1.1",
+  "description": "Four-role orchestrator for DeepSeek Harness: engineer, shrink, verifier, narrator and secretary.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "cordis.patch.yml",
+    "prompts"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-alpha.1 <0.4.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thisperplexityuser/dsh-four-role-orchestrator.git"
+  },
+  "homepage": "https://github.com/thisperplexityuser/dsh-four-role-orchestrator#readme",
+  "license": "MIT"
+}
