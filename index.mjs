@@ -262,6 +262,16 @@ export function apply(ctx, config = {}) {
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
   const secTimeoutMs = Number(config?.secretaryTimeoutMs ?? config?.secTimeoutMs ?? 180000)
+  const webGuardCharCaps = {
+    browser_extract_text: Number(config?.browserExtractMaxChars ?? 3500),
+    browser_snapshot: Number(config?.browserSnapshotMaxChars ?? 6000),
+    browser_extract_links: Number(config?.browserLinksMaxChars ?? 3000),
+    browser_console: Number(config?.browserConsoleMaxChars ?? 3000),
+    browser_network: Number(config?.browserNetworkMaxChars ?? 3000),
+    browser_evaluate: Number(config?.browserEvaluateMaxChars ?? 3000),
+    web_fetch: Number(config?.webFetchMaxChars ?? 5000),
+    web_search: Number(config?.webSearchMaxChars ?? 3000),
+  }
   const pendingCall = new Map()
 
   const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
@@ -400,6 +410,77 @@ export function apply(ctx, config = {}) {
     try { timer.unref?.() } catch {}
     roleTimers.set(key, timer)
   }
+
+  function isWebGuardTarget(exec) {
+    try {
+      const agent = exec && exec.agent
+      if (!agent || !isMain(agent)) return false
+      const st = loadState(agent.id)
+      return !!(st && st.schemaVersion === SCHEMA_VERSION && st.phase === 'engineer')
+    } catch { return false }
+  }
+
+  function capToolContent(content, cap) {
+    if (!Array.isArray(content) || !Number.isFinite(cap) || cap <= 0) return null
+    let textLen = 0
+    for (const b of content) {
+      if (b && b.type === 'text' && typeof b.text === 'string') textLen += b.text.length
+    }
+    if (textLen <= cap) return null
+    const blocks = []
+    let left = cap
+    for (const b of content) {
+      if (!b || typeof b !== 'object') continue
+      if (b.type === 'text' && typeof b.text === 'string') {
+        if (left <= 0) continue
+        const part = b.text.length > left ? b.text.slice(0, left) : b.text
+        left -= part.length
+        blocks.push({ ...b, text: part })
+      } else {
+        blocks.push(b)
+      }
+    }
+    blocks.push({
+      type: 'text',
+      text: `\n[Four-role research guard: output truncated from ${textLen} to ${cap} chars. Use browser_extract_text with a CSS selector and max_chars <= ${cap}; use browser_snapshot only for clicks or forms.]`,
+    })
+    return blocks
+  }
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    try {
+      if (exec && isWebGuardTarget(exec) && exec.name === 'browser_extract_text') {
+        const cap = webGuardCharCaps.browser_extract_text
+        const requested = Number(exec.arguments && exec.arguments.max_chars != null ? exec.arguments.max_chars : 30000)
+        if (Number.isFinite(requested) && requested > cap) {
+          return {
+            kind: 'deny',
+            reason: `browser_extract_text max_chars is capped at ${cap}. Call again with max_chars <= ${cap} and a CSS selector for the main content (for example main or article).`,
+          }
+        }
+      }
+    } catch (error) {
+      logWarn('web guard pre-execute failed: ' + String(error))
+    }
+    return next()
+  })
+
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next()
+    try {
+      if (!exec || !result || !decision || decision.kind !== 'accept') return decision
+      if (Object.hasOwn(decision, 'value') || result.isError) return decision
+      if (!isWebGuardTarget(exec)) return decision
+      const cap = webGuardCharCaps[exec.name]
+      if (!cap) return decision
+      const content = decision.content ?? result.content
+      const capped = capToolContent(content, cap)
+      return capped ? { ...decision, content: capped } : decision
+    } catch (error) {
+      logWarn('web guard failed: ' + String(error))
+      return decision
+    }
+  })
 
   function narratorSnapshot(request) {
     let sid = ''
