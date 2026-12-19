@@ -10,8 +10,8 @@
         narratorLogBatch: 3
         narratorTimeoutMs: 25000
         verifierTimeoutMs: 150000
-        secBatch: 3
-        secDebounceMs: 8000
+        secBatch: 10
+        secDebounceMs: 45000
         secRetryMs: 30000
         secTimeoutMs: 180000
         secMaxChars: 12000

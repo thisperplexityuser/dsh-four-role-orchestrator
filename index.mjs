@@ -252,8 +252,8 @@ export function apply(ctx, config = {}) {
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
   const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 25000)
   const digestChars = Number(config?.digestChars ?? 9000)
-  const secBatch = Number(config?.secBatch ?? 3)
-  const secDebounceMs = Number(config?.secDebounceMs ?? 8000)
+  const secBatch = Number(config?.secBatch ?? 10)
+  const secDebounceMs = Number(config?.secDebounceMs ?? 45000)
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
   const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
@@ -514,7 +514,8 @@ export function apply(ctx, config = {}) {
     st.internalNoticeIds = [...(st.internalNoticeIds || []), notice.id]
     st.triggerId = trigger.id
     saveState(sid, st)
-    void maybeSecretary(sid, true)
+    // Do not force an extra secretary run when shrink starts; the slower
+    // batch/debounce cadence drains it, and the turn end forces one final flush.
     // The turn/end event fires while the driver still owns the running phase;
     // queue the wake-up after the driver has become idle.
     setTimeout(() => {
