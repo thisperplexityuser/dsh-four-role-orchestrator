@@ -270,6 +270,52 @@ export function apply(ctx, config = {}) {
     try { ctx.logger?.warn?.('four-role: ' + message) } catch {}
   }
 
+  const DEFAULT_ROLE_EFFORTS = {
+    engineer: 'high',
+    narrator: 'high',
+    verifier: 'medium',
+    shrink: 'medium',
+    secretary: 'medium',
+  }
+
+  function configuredEffort(role) {
+    const raw = config?.[role + 'ReasoningEffort']
+    if (raw === undefined) return DEFAULT_ROLE_EFFORTS[role] || ''
+    if (raw === null || raw === false) return ''
+    const value = String(raw).trim()
+    if (!value || /^(inherit|default|none)$/i.test(value)) return ''
+    return value
+  }
+
+  function applyModelEffort(agent, role) {
+    const effort = configuredEffort(role)
+    if (!effort) return
+    try {
+      const model = agent && agent.model
+      const current = model && typeof model.current === 'function' ? model.current() : null
+      if (!current || !current.provider || !current.model) return
+      if (current.reasoningEffort === effort) return
+      model.select({ provider: current.provider, model: current.model, reasoningEffort: effort })
+    } catch (error) {
+      logWarn(role + ' reasoning effort failed: ' + String(error))
+    }
+  }
+
+  function roleAgentOptions(agent, role) {
+    const effort = configuredEffort(role)
+    if (!effort) return undefined
+    try {
+      const model = agent && agent.model
+      const current = model && typeof model.current === 'function' ? model.current() : null
+      if (current && current.provider && current.model) {
+        return { provider: current.provider, model: current.model, reasoningEffort: effort }
+      }
+    } catch (error) {
+      logWarn(role + ' role option lookup failed: ' + String(error))
+    }
+    return { reasoningEffort: effort }
+  }
+
   function narratorSnapshot(request) {
     let sid = ''
     try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
@@ -345,6 +391,7 @@ export function apply(ctx, config = {}) {
       try { prev.guardDispose?.() } catch {}
     }
     const rec = { phase }
+    if (phase === 'engineer' || phase === 'shrink') applyModelEffort(agent, phase)
     if (phase === 'engineer') {
       // A complete section keeps the main-agent base prompt (whose long
       // system text stalls the current OmniRoute route when tools are present)
@@ -435,6 +482,7 @@ export function apply(ctx, config = {}) {
     try {
       const prompt = buildVerifierPrompt(st)
       const ac = new AbortController()
+      const verifierOptions = roleAgentOptions(agent, 'verifier')
       activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -443,6 +491,7 @@ export function apply(ctx, config = {}) {
         label: 'verifier',
         delivery: 'caller',
         signal: ac.signal,
+        ...(verifierOptions ? { agentOptions: verifierOptions } : {}),
       })
       st.verifierChildId = activation.childId
       saveState(sid, st)
@@ -597,6 +646,7 @@ export function apply(ctx, config = {}) {
       const digest = digestText(st, digestChars)
       const prompt = `[خلاصه وضعیت مهندس]\n${digest}\n\n[دستور]\nتو ناظر این کار هستی. همین الان ۳ خط تازه از افکار یا فراخوانی ابزار یا خروجی مهندس (بر اساس همان چیزی که در رابط کاربری نمایش داده می‌شود) گذشته است. یک پیام فارسی دقیق، روشن و نسبتاً کامل در ۳ تا ۵ جمله بنویس. بگو چه ابزاری اجرا شد، با چه ورودی یا هدفی، نتیجه‌اش چه بود، و الان مهندس مشغول چه کاری است. فقط از اطلاعات همین خلاصه استفاده کن؛ چیزی از خودت اضافه نکن. عدد، مسیر، نام ابزار و خروجی مهم را عیناً نقل کن. هرگز فقط بنویس SILENT؛ همیشه یک گزارش کوتاه اما دقیق بنویس.`
       const ac = new AbortController()
+      const narratorOptions = roleAgentOptions(agent, 'narrator')
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -605,6 +655,7 @@ export function apply(ctx, config = {}) {
         label: 'narrator',
         delivery: 'caller',
         signal: ac.signal,
+        ...(narratorOptions ? { agentOptions: narratorOptions } : {}),
       })
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
       const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMs) })
@@ -789,6 +840,7 @@ ${packet}
     try {
       const ac = new AbortController()
       const parentCwd = (agent && agent.session && agent.session.header && agent.session.header.cwd) || process.cwd()
+      const secretaryOptions = roleAgentOptions(agent, 'secretary')
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -798,6 +850,7 @@ ${packet}
         label: 'secretary',
         delivery: 'caller',
         signal: ac.signal,
+        ...(secretaryOptions ? { agentOptions: secretaryOptions } : {}),
       })
       const child = ctx.agents.get(activation.childId)
       if (child) {
