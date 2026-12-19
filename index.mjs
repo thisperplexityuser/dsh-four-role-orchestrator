@@ -1,11 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'four-role-orchestrator'
 export const inject = ['agents', 'subagents', 'approval', 'llm', 'connection']
 
-const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(process.env.HOME || '/home/dsh', '.dsh', 'four-role-state')
+const DSH_HOME_DIR = process.env.DSH_HOME && process.env.DSH_HOME.trim() ? process.env.DSH_HOME.trim() : path.join(homedir(), '.dsh')
+const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(DSH_HOME_DIR, 'four-role-state')
 const SCHEMA_VERSION = 2
 const MAIN_PRESET = 'four-role-main'
 const MEMORY_WRITE_TOOLS = ['memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan']
@@ -1271,7 +1273,13 @@ ${packet}
     const items = []
     for (const m of msgs || []) {
       if (!m || !m.role) continue
-      if (m.role === 'system' || m.role === 'developer') {
+      if (m.role === 'system') {
+        items.push(m)
+        continue
+      }
+      if (m.role === 'developer') {
+        // Tool updates are history for the main agent; the shrink phase gets no tools at all.
+        if (m.source && m.source.kind === 'tool-registry') continue
         items.push(m)
         continue
       }
@@ -1326,8 +1334,16 @@ ${packet}
     } else {
       return next()
     }
-    if (finalMsgs === msgs) return next()
+    const shrinkPhase = st.phase === 'shrink'
+    if (finalMsgs === msgs && !shrinkPhase) return next()
     const newOpts = { ...options, messages: finalMsgs }
+    if (shrinkPhase) {
+      // Clearing the live list is not enough: DSH projects toolHistory (including
+      // tools added by other plugins) back into the request when it is present.
+      // The shrink model must receive neither tool schemas nor their history.
+      delete newOpts.tools
+      delete newOpts.toolHistory
+    }
     reentry.add(sid)
     try {
       return ctx.llm.stream(newOpts)

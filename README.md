@@ -69,7 +69,7 @@ dsh --profile web --dump-config
 - `narratorTimeoutMs` (پیش‌فرض 25000)
 - `verifierTimeoutMs` (پیش‌فرض 150000)
 
-فایل‌های حالت در `$DSH_HOME/four-role-state/` و حافظهٔ منشی در `$DSH_HOME/memory/` ساخته می‌شوند. برای تغییر مسیر حالت می‌توان از `FOUR_ROLE_STATE_DIR` یا `memDir` استفاده کرد.
+فایل‌های حالت به‌صورت پیش‌فرض در `$DSH_HOME/four-role-state/` ساخته می‌شوند؛ اگر `DSH_HOME` تعریف نشده باشد، `~/.dsh/four-role-state/` استفاده می‌شود (روی ویندوز یعنی `%USERPROFILE%\.dsh\four-role-state\`). برای تغییر مسیر حالت می‌توان از `FOUR_ROLE_STATE_DIR` یا `memDir` استفاده کرد. حافظهٔ منشی در `$DSH_HOME/memory/` ساخته می‌شود.
 
 ## نکته‌ها
 
@@ -84,7 +84,7 @@ dsh --profile web --dump-config
 dsh plugin --profile web remove dsh-four-role-orchestrator
 ```
 
-فایل‌های حالت را در صورت تمایل می‌توانید دستی از `$DSH_HOME/four-role-state/` پاک کنید.
+فایل‌های حالت را در صورت تمایل می‌توانید دستی از `~/.dsh/four-role-state/` پاک کنید.
 
 
 ## اتصال به حافظهٔ بلندمدت (Plastic Memory)
