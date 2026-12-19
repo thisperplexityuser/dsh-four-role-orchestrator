@@ -1,0 +1,89 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const root = here + '/..'
+const read = (p) => fs.readFileSync(path.join(root, p), 'utf8')
+const failures = []
+const assert = (cond, msg) => { if (!cond) failures.push(msg) }
+
+const pkg = JSON.parse(read('package.json'))
+const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
+assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
+assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
+assert(pkg.version === '0.4.0', 'package version is not 0.4.0')
+
+const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
+for (const f of files) {
+  const s = read(f)
+  assert(!/verifier|Verifier|VERIFIER|بازرس/.test(s), f + ' still contains verifier text')
+  assert(!/dsh-four-role-orchestrator|Four-Role Main|Four-Role Orchestrator/.test(s), f + ' still contains the old plugin name')
+}
+
+const client = read('client.js')
+const saveStart = client.indexOf('onClick: onSave, disabled')
+assert(saveStart > 0, 'save button not found in client.js')
+const saveChunk = client.slice(saveStart, saveStart + 700)
+assert(saveChunk.includes("background: 'transparent'"), 'save button background is not transparent')
+assert(saveChunk.includes('color: primary'), 'save button does not use the primary text color')
+assert(!saveChunk.includes('var(--dsw-alias-brand-primary') && !saveChunk.includes("color: '#fff'"), 'save button still uses the broken brand/white style')
+assert(!/ROLE_ROWS[\s\S]{0,400}verifier/.test(client), 'verifier row still exists in role settings')
+
+const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ht-test-'))
+process.env.FOUR_ROLE_STATE_DIR = stateRoot
+const handlers = new Map()
+const ctx = {
+  logger: { warn() {} },
+  on(event, fn) { handlers.set(event, fn) },
+  effect(fn) { try { fn() } catch {} },
+  connection: { fetch: { register() { return () => {} } } },
+  agents: { get() { return null } },
+  subagents: {},
+  approval: { setPolicy() {} },
+  llm: { async stream() { return { ok: true } } },
+}
+mod.apply(ctx, {})
+const created = handlers.get('agent/created')
+assert(typeof created === 'function', 'agent/created handler missing')
+
+const sampleTools = ['read', 'pwsh', 'web_search', 'web_fetch', 'anysearch_capabilities', 'cua_run_code', 'memory_search', 'memory_snapshot', 'memory_health', 'memory_source', 'memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan', 'unrelated_extra_tool']
+async function restrictionsFor(preset) {
+  const calls = []
+  const agent = {
+    id: 'test-' + preset,
+    session: { header: { agentPreset: preset } },
+    ctx: { tools: {
+      get(name) { return sampleTools.includes(name) ? { name } : null },
+      restrict(filter) { calls.push(filter); return () => {} },
+    } },
+  }
+  await created({ agent, source: {} })
+  return calls
+}
+
+const narrator = await restrictionsFor('narrator')
+const narratorAllow = narrator.find((f) => Array.isArray(f.allow))
+assert(narratorAllow && narratorAllow.allow.length === 0, 'narrator does not receive an empty allow restriction')
+
+const secretary = await restrictionsFor('secretary')
+const secretaryAllow = secretary.find((f) => Array.isArray(f.allow))
+assert(secretaryAllow && secretaryAllow.allow.length > 0, 'secretary allow restriction missing')
+assert(secretaryAllow && secretaryAllow.allow.every((n) => /^memory_(search|snapshot|health|source|save|forget|confirm|promote|scan)$/.test(n)), 'secretary can see non-memory tools')
+assert(secretaryAllow && !secretaryAllow.allow.includes('web_search') && !secretaryAllow.allow.includes('anysearch_capabilities') && !secretaryAllow.allow.includes('cua_run_code'), 'secretary can see AnySearch, web, or computer-use tools')
+
+const engineer = await restrictionsFor('engineer')
+assert(!engineer.some((f) => Array.isArray(f.allow)), 'engineer is wrongly limited by a role allow-list')
+
+const index = read('index.mjs')
+assert(!/startVerifier\(|runVerifier\(|buildVerifierPrompt\(/.test(index), 'verifier pipeline code still present')
+assert(/startShrink\(agent, st\)/.test(index), 'engineer does not go directly to startShrink')
+
+fs.rmSync(stateRoot, { recursive: true, force: true })
+if (failures.length) {
+  console.error(JSON.stringify({ failures }, null, 2))
+  process.exit(1)
+}
+console.log('regression-tetralogy: ok')
+process.exit(0)

@@ -1,7 +1,7 @@
 {
-  "name": "dsh-four-role-orchestrator",
-  "version": "0.3.8",
-  "description": "Four-role agent orchestration with Snitch narrator panel and event-driven trusted memory secretary for DeepSeek Harness.",
+  "name": "harness-tetralogy",
+  "version": "0.4.0",
+  "description": "Harness Tetralogy — engineer, Clinical Shrink, Snitch narrator, and trusted-memory secretary orchestration for DeepSeek Harness.",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -21,7 +21,7 @@
     "dsh": ">=0.3.0-rc.3 <0.4.0-0"
   },
   "scripts": {
-    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs"
+    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs && node tests/regression-tetralogy.mjs"
   },
   "dsh": {
     "bundle": {

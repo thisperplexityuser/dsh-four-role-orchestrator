@@ -3,7 +3,7 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
-export const name = 'four-role-orchestrator'
+export const name = 'harness-tetralogy'
 export const inject = ['agents', 'subagents', 'approval', 'llm', 'connection']
 
 const DSH_HOME_DIR = process.env.DSH_HOME && process.env.DSH_HOME.trim() ? process.env.DSH_HOME.trim() : path.join(homedir(), '.dsh')
@@ -11,6 +11,8 @@ const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(DSH_HOME_DIR, 'fo
 const SCHEMA_VERSION = 2
 const MAIN_PRESET = 'four-role-main'
 const MEMORY_WRITE_TOOLS = ['memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan']
+const MEMORY_READ_TOOLS = ['memory_search', 'memory_snapshot', 'memory_health', 'memory_source']
+const SECRETARY_TOOLS = [...MEMORY_READ_TOOLS, ...MEMORY_WRITE_TOOLS]
 
 function readPrompt(name) {
   try {
@@ -73,7 +75,7 @@ function trunc(s, n) {
 }
 function isInternalUserText(text) {
   const x = String(text || '').trimStart()
-  return x.startsWith('[four-role') || x.startsWith('[درون‌سیستمی]')
+  return x.startsWith('[four-role') || x.startsWith('[harness-tetralogy') || x.startsWith('[درون‌سیستمی]')
 }
 
 function freshState(sid) {
@@ -91,7 +93,6 @@ function freshState(sid) {
     engineerReport: '',
     engineerTurnEndReason: null,
     stopped: null,
-    verdict: '',
     toolCalls: 0,
     lastTool: null,
     bundleText: '',
@@ -103,12 +104,6 @@ function freshState(sid) {
     shrinkStartedAt: null,
     lastInterrupted: null,
     pendingUserPrompts: [],
-    verifierChildId: null,
-    verifierStartedAt: null,
-    verifierFinishedAt: null,
-    verifierRunId: null,
-    verifierInterrupted: false,
-    verifierStopVerdict: '',
     digest: defaultDigest(),
     capHit: null,
     narratorFeed: [],
@@ -139,7 +134,6 @@ function checkNumericFidelity(st) {
     st.originalPrompt || '',
     (st.steers || []).map((x) => x.text || '').join('\n'),
     st.engineerReport || '',
-    st.verdict || '',
   ].join('\n'))
   const allowNums = []
   for (const m of allowText.matchAll(/\d+(?:\.\d+)?/g)) allowNums.push(Number(m[0]))
@@ -191,7 +185,6 @@ function phaseNotice(st) {
   if (st.stopRequestedAt) return NARRATOR_PREFIX + 'درخواست توقف به مهندس فرستاده شد.'
   if (st.capHit) return NARRATOR_PREFIX + 'سقف مصرف یا گام پر شد؛ مهندس متوقف شد.'
   if (st.phase === 'engineer') return NARRATOR_PREFIX + 'تسک به مهندس سپرده شد؛ منتظر گزارش پایانی هستم.'
-  if (st.phase === 'verifier') return NARRATOR_PREFIX + 'کار مهندس تمام شد؛ بازرس در حال بررسی است.'
   return NARRATOR_PREFIX + 'در حال کار…'
 }
 
@@ -247,8 +240,8 @@ function digestText(st, maxChars) {
 export function apply(ctx, config = {}) {
   const phaseByAgent = new Map()
   const memoryWriterDisposers = new Map()
+  const roleToolDisposers = new Map()
   const reentry = new Set()
-  const verifierTimeoutMs = Number(config?.verifierTimeoutMs ?? 150000)
   const maxTokens = Number(config?.maxTokens ?? 200000000)
   const maxSteps = Number(config?.maxSteps ?? 60)
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
@@ -279,17 +272,16 @@ export function apply(ctx, config = {}) {
   const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
 
   function logWarn(message) {
-    try { ctx.logger?.warn?.('four-role: ' + message) } catch {}
+    try { ctx.logger?.warn?.('harness-tetralogy: ' + message) } catch {}
   }
 
   const DEFAULT_ROLE_EFFORTS = {
     engineer: 'high',
     narrator: 'high',
-    verifier: 'medium',
     shrink: 'medium',
     secretary: 'medium',
   }
-  const ROLE_KEYS = ['engineer', 'narrator', 'verifier', 'shrink', 'secretary']
+  const ROLE_KEYS = ['engineer', 'narrator', 'shrink', 'secretary']
   const EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh', 'max']
 
   function configuredEffort(role) {
@@ -305,7 +297,6 @@ export function apply(ctx, config = {}) {
     return {
       engineer: { enabled: true, reasoningEffort: configuredEffort('engineer'), timeoutMs: Number(config?.engineerTimeoutMs ?? 0) },
       narrator: { enabled: true, reasoningEffort: configuredEffort('narrator'), timeoutMs: narratorTimeoutMs },
-      verifier: { enabled: true, reasoningEffort: configuredEffort('verifier'), timeoutMs: verifierTimeoutMs },
       shrink: { enabled: true, reasoningEffort: configuredEffort('shrink'), timeoutMs: Number(config?.shrinkTimeoutMs ?? 0) },
       secretary: { enabled: true, reasoningEffort: configuredEffort('secretary'), timeoutMs: secTimeoutMs },
     }
@@ -406,7 +397,7 @@ export function apply(ctx, config = {}) {
       if (role === 'shrink' && cur.phase !== 'shrink') return
       logWarn(role + ' timeout after ' + ms + 'ms')
       try {
-        if (agent && agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'four-role ' + role + ' timeout' })
+        if (agent && agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'harness-tetralogy ' + role + ' timeout' })
       } catch (error) { logWarn(role + ' timeout cancel failed: ' + String(error)) }
     }, ms)
     try { timer.unref?.() } catch {}
@@ -518,7 +509,7 @@ export function apply(ctx, config = {}) {
 
   try {
     ctx.effect(() => ctx.connection.fetch.register({
-      path: '/api/four-role/narrator',
+      path: '/api/harness-tetralogy/narrator',
       methods: ['GET', 'HEAD'],
       requestBody: 'buffered',
       fetch: (request) => {
@@ -533,7 +524,7 @@ export function apply(ctx, config = {}) {
           return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
         }
       },
-    }), 'four-role: narrator snapshot route')
+    }), 'harness-tetralogy: narrator snapshot route')
   } catch (error) {
     logWarn('narrator snapshot route failed: ' + String(error))
   }
@@ -558,7 +549,7 @@ export function apply(ctx, config = {}) {
 
   try {
     ctx.effect(() => ctx.connection.fetch.register({
-      path: '/api/four-role/settings',
+      path: '/api/harness-tetralogy/settings',
       methods: ['GET', 'POST'],
       requestBody: 'buffered',
       fetch: async (request) => {
@@ -579,7 +570,7 @@ export function apply(ctx, config = {}) {
           const cur = loadState(sid)
           const isFourRole = !!(agent && isMain(agent)) || !!(cur && cur.schemaVersion === SCHEMA_VERSION && cur.preset === MAIN_PRESET)
           if (!isFourRole || !cur || cur.schemaVersion !== SCHEMA_VERSION) {
-            return Response.json({ ok: false, error: 'not a four-role session' }, { status: 404, headers })
+            return Response.json({ ok: false, error: 'not a Harness Tetralogy session' }, { status: 404, headers })
           }
           const next = normalizeRoleSettings(body && body.roles, effectiveRoleSettings(cur))
           cur.roleSettings = next
@@ -608,7 +599,7 @@ export function apply(ctx, config = {}) {
           return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
         }
       },
-    }), 'four-role: role settings route')
+    }), 'harness-tetralogy: role settings route')
   } catch (error) {
     logWarn('role settings route failed: ' + String(error))
   }
@@ -640,14 +631,14 @@ export function apply(ctx, config = {}) {
       // system text stalls the current OmniRoute route when tools are present)
       // out of the engineer request; tool schemas still come from the preset.
       rec.promptDispose = agent.ctx.systemPrompt.section({
-        name: 'four-role-persona',
+        name: 'harness-tetralogy-persona',
         order: 10,
         complete: true,
         text: ENGINEER_PROMPT,
       })
     } else if (phase === 'shrink') {
       rec.promptDispose = agent.ctx.systemPrompt.section({
-        name: 'four-role-persona',
+        name: 'harness-tetralogy-persona',
         order: 10,
         complete: true,
         text: SHRINK_PROMPT,
@@ -693,7 +684,6 @@ export function apply(ctx, config = {}) {
     lines.push('', '[گزارش مهندس]', st.engineerReport || '(گزارش متنی از مهندس ثبت نشد.)')
     if (st.stopped) lines.push('', '[وضعیت توقف]', 'کار مهندس با درخواست توقف کاربر قطع شد.')
     if (st.capHit) lines.push('', '[سقف]', 'سقف ' + st.capHit.kind + ' پر شد (مقدار ' + st.capHit.value + ' از ' + st.capHit.limit + ').')
-    lines.push('', '[حکم بازرس]', st.verdict || 'VERIFIER: skipped')
     lines.push('', '[دستور]', 'تو روان‌شناس این سیستم هستی و پاسخ نهایی را به زبان کاربر و مطابق پرسونای خودت بده. اگر مهندس متوقف شده یا گزارش کامل نیست، صادقانه بگو. لازم نیست دربارهٔ نداشتن ابزار یا «فقط منتقل‌کردن حرف‌های مهندس» حرفی بزنی؛ مستقیم حکم نهایی را بده. هرگز ابزار یا tool call تولید نکن.')
     return lines.join('\n')
   }
@@ -706,103 +696,10 @@ export function apply(ctx, config = {}) {
     return parts.join('\n')
   }
 
-  function buildVerifierPrompt(st) {
-    const lines = []
-    lines.push('[درخواست اصلی کاربر]', st.originalPrompt || '')
-    if (st.steers && st.steers.length) {
-      lines.push('', '[پیام‌های میان‌راهی کاربر]')
-      for (const s of st.steers) lines.push('- ' + (s.text || ''))
-    }
-    lines.push('', '[گزارش مهندس]', st.engineerReport || '(گزارش متنی ثبت نشد.)')
-    lines.push('', '[دستور]', 'تو بازرس این سیستم هستی و ابزارهای تو فقط برای خواندن و بررسی است. هرگز چیزی ننویس، فایل نساز یا تغییر نده. ادعاهای گزارش مهندس را با مدارک واقعی بسنج؛ اگر لازم شد فایل‌ها را بخوان یا با دستورهای فقط‌خواندنی بررسی کن.')
-    lines.push('در پایان فقط این قالب را بنویس:', 'VERDICT: ACCEPT یا REJECT یا INCONCLUSIVE', 'REASON: یک تا سه جمله')
-    return lines.join('\n')
-  }
-
-  async function runVerifier(agent, st) {
-    const sid = agent.id
-    let timer = null
-    let activation = null
-    try {
-      const prompt = buildVerifierPrompt(st)
-      const ac = new AbortController()
-      const verifierOptions = roleAgentOptions(agent, 'verifier', st)
-      const verifierTimeoutMsNow = roleTimeoutMs(st, 'verifier') || verifierTimeoutMs
-      activation = await ctx.subagents.startActivation({
-        provider: 'spawn',
-        parent: agent,
-        prompt: [{ type: 'text', text: prompt }],
-        agentPreset: 'verifier',
-        label: 'verifier',
-        delivery: 'caller',
-        signal: ac.signal,
-        ...(verifierOptions ? { agentOptions: verifierOptions } : {}),
-      })
-      st.verifierChildId = activation.childId
-      saveState(sid, st)
-      const child = ctx.agents.get(activation.childId)
-      if (child) {
-        try { ctx.approval.setPolicy(child, 'never') } catch (error) { logWarn('verifier approval: ' + String(error)) }
-        try { child.session.append('sandbox/mode', { mode: 'read-only' }) } catch (error) { logWarn('verifier sandbox: ' + String(error)) }
-      }
-      const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
-      const timeoutPromise = new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ __timeout: true }), verifierTimeoutMsNow)
-      })
-      const result = await Promise.race([resultPromise, timeoutPromise])
-      if (result && result.__timeout) {
-        try { ctx.subagents.interrupt(activation.childId, { kind: 'user' }) } catch {}
-        try { activation.dispose?.() } catch {}
-        return 'VERIFIER: timeout'
-      }
-      if (result && result.__error) return 'VERIFIER: error ' + String(result.__error)
-      const text = (textOf(result && result.output) || '').trim()
-      if (!text) return 'VERIFIER: empty (' + String((result && result.stopReason) || 'unknown') + ')'
-      return text
-    } catch (error) {
-      return 'VERIFIER: error ' + String(error)
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
-  }
-
-  function startVerifier(agent, st) {
-    const sid = agent.id
-    st.phase = 'verifier'
-    st.verifierStartedAt = Date.now()
-    st.verifierFinishedAt = null
-    st.verifierChildId = null
-    st.verifierInterrupted = false
-    st.verifierStopVerdict = ''
-    st.verifierRunId = randomUUID()
-    st.verdict = ''
-    saveState(sid, st)
-    const runId = st.verifierRunId
-    void runVerifier(agent, st).then((verdict) => {
-      const cur = loadState(sid)
-      if (!cur || cur.phase !== 'verifier' || cur.verifierRunId !== runId) return
-      cur.verifierChildId = null
-      cur.verifierFinishedAt = Date.now()
-      if (cur.verifierInterrupted) verdict = cur.verifierStopVerdict || 'VERIFIER: skipped (stopped by user)'
-      cur.verdict = String(verdict || '').trim() || 'VERIFIER: unavailable'
-      saveState(sid, cur)
-      startShrink(agent, cur, cur.verdict)
-    }).catch((error) => {
-      const cur = loadState(sid)
-      if (!cur || cur.phase !== 'verifier' || cur.verifierRunId !== runId) return
-      cur.verifierChildId = null
-      cur.verifierFinishedAt = Date.now()
-      cur.verdict = 'VERIFIER: error ' + String(error)
-      saveState(sid, cur)
-      startShrink(agent, cur, cur.verdict)
-    })
-  }
-
   function finishWithoutShrink(agent, st) {
     const sid = agent.id
     clearRoleTimeout(sid, 'engineer')
     clearRoleTimeout(sid, 'shrink')
-    st.verdict = 'VERIFIER: skipped (shrink disabled)'
     st.phase = 'idle'
     st.finishedAt = Date.now()
     st.triggerId = null
@@ -822,13 +719,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function startShrink(agent, st, verdict) {
+  function startShrink(agent, st) {
     const sid = agent.id
     if (!roleEnabled(st, 'shrink')) { finishWithoutShrink(agent, st); return }
     clearRoleTimeout(sid, 'engineer')
     st.phase = 'shrink'
-    st.verdict = verdict || (st.stopped ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped')
-    recordSecEvent(sid, 'verifier', st.verdict, Date.now())
     st.bundleText = buildBundle(st)
     st.shrinkStartedAt = Date.now()
     st.triggerId = null
@@ -836,7 +731,7 @@ export function apply(ctx, config = {}) {
     applyPhase(agent, 'shrink')
     armRoleTimeout(agent, sid, 'shrink', roleTimeoutMs(st, 'shrink'))
     const notice = makeNoticeMessage('[درون‌سیستمی] نوبت روان‌شناس')
-    const trigger = makeUserMessage('[four-role phase trigger]')
+    const trigger = makeUserMessage('[harness-tetralogy phase trigger]')
     st.internalNoticeIds = [...(st.internalNoticeIds || []), notice.id]
     st.triggerId = trigger.id
     saveState(sid, st)
@@ -852,6 +747,26 @@ export function apply(ctx, config = {}) {
     }, 50)
   }
 
+  function restrictRoleTools(agent, preset) {
+    if (!agent || !agent.ctx || !agent.ctx.tools || !preset) return null
+    let filter = null
+    if (preset === 'narrator') {
+      filter = { allow: [] }
+    } else if (preset === 'secretary') {
+      const allow = SECRETARY_TOOLS.filter((name) => {
+        try { return !!agent.ctx.tools.get(name, agent) } catch { return false }
+      })
+      if (allow.length) filter = { allow }
+    }
+    if (!filter) return null
+    try {
+      return agent.ctx.tools.restrict(filter)
+    } catch (error) {
+      logWarn('role tool restriction failed (' + preset + '): ' + String(error))
+      return null
+    }
+  }
+
   ctx.on('agent/created', async ({ agent, source }) => {
     try {
       const preset = agent && agent.session && agent.session.header && agent.session.header.agentPreset
@@ -859,6 +774,8 @@ export function apply(ctx, config = {}) {
         const dispose = agent.ctx.tools.restrict({ deny: MEMORY_WRITE_TOOLS })
         memoryWriterDisposers.set(agent.id, dispose)
       }
+      const roleDispose = restrictRoleTools(agent, preset)
+      if (roleDispose) roleToolDisposers.set(agent.id, roleDispose)
     } catch (error) {
       logWarn('memory writer restriction failed: ' + String(error))
     }
@@ -883,6 +800,11 @@ export function apply(ctx, config = {}) {
       try { disposeMemory() } catch {}
       memoryWriterDisposers.delete(agent.id)
     }
+    const disposeRole = roleToolDisposers.get(agent.id)
+    if (disposeRole) {
+      try { disposeRole() } catch {}
+      roleToolDisposers.delete(agent.id)
+    }
     disposeAgent(agent)
   }, { global: true })
 
@@ -899,7 +821,7 @@ export function apply(ctx, config = {}) {
     saveState(agent.id, st)
     logWarn('cap hit on ' + agent.id + ': ' + JSON.stringify(hit))
     try {
-      if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'four-role ' + hit.kind + ' cap' })
+      if (agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'harness-tetralogy ' + hit.kind + ' cap' })
     } catch (error) {
       logWarn('cap cancel failed: ' + String(error))
     }
@@ -988,7 +910,6 @@ export function apply(ctx, config = {}) {
     'engineer-reasoning': 'فکر مهندس',
     'engineer-tool': 'فراخوانی ابزار مهندس',
     'engineer-result': 'نتیجهٔ ابزار مهندس',
-    verifier: 'حکم بازرس',
     'final-answer': 'پاسخ نهایی روان‌شناس',
   }
   const SEC_KIND_LIMITS = {
@@ -997,7 +918,6 @@ export function apply(ctx, config = {}) {
     'engineer-reasoning': 1800,
     'engineer-tool': 1600,
     'engineer-result': 2400,
-    verifier: 2200,
     'final-answer': 4000,
   }
 
@@ -1099,7 +1019,7 @@ ${packet}
 فاز فعلی: ${st && st.phase || 'idle'}
 
 [دستور]
-تو منشی حافظهٔ این سیستم چهارنقشی هستی. این بسته شامل پیام کاربر، کارهای مهندس (متن، فکر، فراخوانی ابزار و نتیجه)، حکم بازرس و پاسخ نهایی است. همه را بررسی کن و فقط نکات پایدار را با ابزارهای حافظه ثبت یا به‌روزرسانی کن.
+تو منشی حافظهٔ این سیستم Harness Tetralogy هستی. این بسته شامل پیام کاربر، کارهای مهندس (متن، فکر، فراخوانی ابزار و نتیجه) و پاسخ نهایی روان‌شناس است. همه را بررسی کن و فقط نکات پایدار را با ابزارهای حافظه ثبت یا به‌روزرسانی کن.
 
 قوانین:
 - فقط از ابزارهای جست‌وجو و ثبت حافظه استفاده کن. فایل جداگانه نساز و چیزی را با ابزار فایل ویرایش نکن.
@@ -1210,28 +1130,6 @@ ${packet}
       applyPhase(agent, 'engineer')
       clearRoleTimeout(sid, 'shrink')
       armRoleTimeout(agent, sid, 'engineer', roleTimeoutMs(fresh, 'engineer'))
-      return next()
-    }
-
-    if (st.phase === 'verifier') {
-      if (userMessages.length) {
-        const texts = userMessages.map(messageText).map((x) => x.trim()).filter(Boolean)
-        const cmd = (texts.join(' ') || '').trim().toLowerCase()
-        if (/^\/(stop|cancel)(\s|$)/i.test(cmd)) {
-          st.stopped = 'user'
-          st.verifierInterrupted = true
-          st.verifierStopVerdict = 'VERIFIER: skipped (stopped by user)'
-          if (st.verifierChildId) {
-            try { ctx.subagents.interrupt(st.verifierChildId, { kind: 'user' }) } catch (error) { logWarn('verifier stop interrupt: ' + String(error)) }
-          }
-          saveState(sid, st)
-          return { kind: 'reject' }
-        }
-        st.pendingUserPrompts = st.pendingUserPrompts || []
-        for (const text of texts) st.pendingUserPrompts.push({ text, at: Date.now() })
-        saveState(sid, st)
-        return { kind: 'reject' }
-      }
       return next()
     }
 
@@ -1461,16 +1359,8 @@ ${packet}
       saveState(sid, st)
       if (!roleEnabled(st, 'shrink')) {
         finishWithoutShrink(agent, st)
-      } else if (st.capHit) {
-        startShrink(agent, st, 'VERIFIER: skipped (cap hit: ' + st.capHit.kind + ')')
-      } else if (reason.kind !== 'completed') {
-        startShrink(agent, st, reason.kind === 'aborted' ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped (engineer ' + reason.kind + ')')
-      } else if (!roleEnabled(st, 'verifier')) {
-        startShrink(agent, st, 'VERIFIER: skipped (disabled)')
-      } else if ((st.toolCalls || 0) === 0) {
-        startShrink(agent, st, 'VERIFIER: skipped (0 tools used)')
       } else {
-        startVerifier(agent, st)
+        startShrink(agent, st)
       }
       return
     }

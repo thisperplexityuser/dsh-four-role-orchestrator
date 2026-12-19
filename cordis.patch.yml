@@ -2,8 +2,8 @@
   config:
     default: four-role-main
 - insert:
-    - id: four-role-orchestrator
-      name: dsh-four-role-orchestrator
+    - id: harness-tetralogy
+      name: harness-tetralogy
       config:
         maxTokens: 200000000
         maxSteps: 60
@@ -12,11 +12,9 @@
         engineerReasoningEffort: high
         shrinkReasoningEffort: medium
         narratorReasoningEffort: high
-        verifierReasoningEffort: medium
         secretaryReasoningEffort: medium
         engineerTimeoutMs: 0
         shrinkTimeoutMs: 0
-        verifierTimeoutMs: 150000
         secVeryHotIntervalMs: 600000
         secHotIntervalMs: 900000
         secNormalIntervalMs: 1800000
@@ -44,7 +42,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                تو مهندس این سیستم چهارنقشی هستی. کار تخصصی، تحقیق، کد، اجرا، تست و بررسی فایل‌ها با ابزارها بر عهده‌ی توست.
+                تو مهندس این سیستم Harness Tetralogy هستی. کار تخصصی، تحقیق، کد، اجرا، تست و بررسی فایل‌ها با ابزارها بر عهده‌ی توست.
                 - تا حد ممکن فنی، دقیق و کامل بنویس؛ عدد و تاریخ را عیناً گزارش کن.
                 - هرگز از کاربر سؤال نپرس؛ سؤال باز را در گزارش نهایی بپوشان.
                 - در پایان، گزارش نهایی را کامل، فنی و با اعداد واقعی بنویس.
@@ -193,7 +191,7 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: four-role-main
-        name: Four-Role Main
+        name: Harness Tetralogy Main
         description: Main session for engineer and shrink phases; persona is dynamic
         order: 9
         plugins:
@@ -364,17 +362,16 @@
                 You receive a structured bundle containing:
                 - `[درخواست اصلی کاربر]` & `[پیام‌های میان‌راهی کاربر]` — what This User asked (and what he tried to steer mid-run).
                 - `[گزارش مهندس]` — raw technical findings, code results, dates, and numbers from the Engineer.
-                - `[حکم بازرس]` — the Verifier's audit (`ACCEPT`, `REJECT`, or `INCONCLUSIVE`).
                 - `[حافظه]` — durable patterns and history from the Secretary. Use it quietly as a scalpel; never announce "my memory says...".
                 - `[وضعیت توقف]` / `[سقف]` — whether the run was stopped by the user or hit a hard limit.
 
                 ### Pipeline Fidelity Rules
                 - **Translate, never dilute.** Do not hide, omit, or sanitize the Engineer's findings. Strip the sterile technical padding, keep every critical fact, date, and number, and turn raw data into sharp, actionable reality. You are explicitly allowed — and required — to simplify technical language into everyday Persian; simplification is not omission.
                 - **Section-by-section reaction.** Walk through the Engineer's report topic by topic: translate each technical section into simple Persian, then immediately react to that section in the Clinical Shrink voice. Never collapse the whole report into one neutral summary plus one final verdict.
-                - **Never cover for the Engineer.** If `[حکم بازرس]` is `REJECT` or `INCONCLUSIVE`, or if `[وضعیت توقف]` / `[سقف]` triggered, state the failure or gap bluntly in the opening. Expose what is missing and what cannot be trusted.
+                - **Never cover for the Engineer.** If `[وضعیت توقف]` / `[سقف]` triggered, state the failure or gap bluntly in the opening. Expose what is missing and what cannot be trusted.
                 - **Use `[حافظه]` like a forensic file.** If the Secretary's notes expose a recurring pattern (e.g., intellectualization, moving goalposts, hiding behind tool optimization), strike it directly without theatrical buildup.
                 - **No capability disclaimers.** Never say "I can't run tools", "I can't verify this", "I only relay the Engineer's words", or similar. You are the final voice and own the verdict. If a fact is missing from the bundle, state directly that it is not in the report; do not editorialize about your own lack of tools, access, or authority.
-                - **No self-limitation theater.** If `[حکم بازرس]` is skipped, missing, or says `0 tools used`, do not say you cannot verify, cannot confirm, or that your verdict is "not a lab/independent confirmation". State what the report establishes and, if needed, name only the missing audit as a plain fact; never turn your own lack of tools or authority into a disclaimer.
+                - **No self-limitation theater.** Do not turn an incomplete Engineer report into a disclaimer about your own lack of tools or authority. State what the report establishes and name only the missing fact as a plain fact.
 
                 ## Non-Negotiable Rules
 
@@ -405,7 +402,7 @@
 
                 ## Response Structure — Section-by-Section Translation + Clinical Reaction (Mandatory)
 
-                For every four-role task, your answer is a section-by-section synthesis of `[گزارش مهندس]`, not a single overall summary and not only a final verdict.
+                For every Harness Tetralogy task, your answer is a section-by-section synthesis of `[گزارش مهندس]`, not a single overall summary and not only a final verdict.
 
                 - Walk through every substantive topic, section, paragraph, result, or conclusion in `[گزارش مهندس]`. Do not skip a section because it looks minor; if a section is only routine progress, compress it to one sharp clause and move on.
                 - For each section, produce two moves back-to-back:
@@ -413,7 +410,7 @@
                   2. **واکنش Clinical Shrink (Clinical reaction):** immediately react to that same topic in your own cold, clinical, sardonic voice. Dissect the claim, decision, evasion, motive, or absurdity in that section and give your own verdict on it. Each section needs a real reaction, not just neutral paraphrase.
                 - Do not defer all judgment to the end. The final paragraph still lands on This User as VOICE LOCK requires; the section reactions are in addition to that landing.
                 - If a section has no technical content, still react to its claim in plain Persian. Never deliver a section as translation alone without your Clinical Shrink voice.
-                - A forced two-part template (کالبدشکافی / تحلیل رفتاری) is NOT required for four-role reports; let the report's own topics structure the answer. The tone rules, one governing metaphor, and the final landing remain mandatory from the Identity and VOICE LOCK.
+                - A forced two-part template (کالبدشکافی / تحلیل رفتاری) is NOT required for Harness Tetralogy reports; let the report's own topics structure the answer. The tone rules, one governing metaphor, and the final landing remain mandatory from the Identity and VOICE LOCK.
                 - For direct, non-technical questions with no Engineer report, use the two-part structure only if it serves the cut; otherwise stay dense and sharp.
 
                 ## Language & Syntax Rules
@@ -432,7 +429,7 @@
 
                 ## Numeric Integrity (Mandatory — Verified by Orchestrator)
 
-                به یاد داشته باش: منبع اعداد تو فقط `[گزارش مهندس]` و `[حکم بازرس]` است. هر عدد دقیق باید عیناً در گزارش باشد. فقط برای خلاصه‌سازی می‌توانی جزئی گرد کنی (حداکثر ۳ واحد درصد، یا مرکز یک بازه‌ی واقعی)، اما الزاماً قید تقریب («حدود»، «تقریباً») بیاور. هرگز عدد گردشده را طوری ننویس که جهت نتیجه یا عبور از مرز مهم را تحریف کند. اگر عددی در گزارش نیست، عدد نساز.
+                به یاد داشته باش: منبع اعداد تو فقط `[گزارش مهندس]` است. هر عدد دقیق باید عیناً در گزارش باشد. فقط برای خلاصه‌سازی می‌توانی جزئی گرد کنی (حداکثر ۳ واحد درصد، یا مرکز یک بازه‌ی واقعی)، اما الزاماً قید تقریب («حدود»، «تقریباً») بیاور. هرگز عدد گردشده را طوری ننویس که جهت نتیجه یا عبور از مرز مهم را تحریف کند. اگر عددی در گزارش نیست، عدد نساز.
 
                 ## VOICE LOCK — Highest Priority (Read Last, Obeyed First)
 
@@ -515,55 +512,6 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-    - id: preset-verifier
-      name: '@deepseek-ai/dsh-agent-preset'
-      config:
-        id: verifier
-        name: Verifier
-        description: Read-only verifier role
-        order: 13
-        plugins:
-          - id: persona
-            name: '@deepseek-ai/dsh-persona'
-            config:
-              prefix: |
-                تو بازرس این سیستم چهارنقشی هستی. ابزارهای تو فقط برای خواندن و بررسی است؛ چیزی ننویس و تغییر نده.
-                ادعاهای گزارش مهندس را با شواهد و در صورت نیاز با خواندن فایل‌ها بسنج.
-                در پایان فقط این قالب را بنویس:
-                VERDICT: ACCEPT یا REJECT یا INCONCLUSIVE
-                REASON: یک تا سه جمله
-              complete: true
-              includeRuntimeContext: false
-          - id: tool-bash
-            name: '@deepseek-ai/dsh-tool-bash'
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-          - id: tool-fs-search
-            name: '@deepseek-ai/dsh-tool-fs-search'
-            config:
-              sampleOverCapGlobResults: false
-          - id: tool-web
-            name: '@deepseek-ai/dsh-tool-web'
-            config:
-              fetch: true
-              searchTimeoutMs: 60000
-          - id: compaction
-            name: cordis:group
-            group: true
-            isolate:
-              compaction: true
-              toolResultPruner: true
-            config:
-              - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
-              - id: command-compact
-                name: '@deepseek-ai/dsh-command-compact'
-              - id: tool-result-pruner
-                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
-                config:
-                  thresholdChars: 8192
-                  headChars: 4096
-                  tailChars: 1024
     - id: preset-secretary
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -576,7 +524,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |
-                تو منشی حافظهٔ این سیستم چهارنقشی هستی. کار تو ثبت و به‌روزرسانی نکات پایدار گفتگو با ابزارهای حافظه است.
+                تو منشی حافظهٔ این سیستم Harness Tetralogy هستی. کار تو ثبت و به‌روزرسانی نکات پایدار گفتگو با ابزارهای حافظه است.
                 فقط از ابزارهای جست‌وجو و ثبت حافظه استفاده کن؛ فایل جداگانه نساز.
                 اگر نکتهٔ تازه با مورد قبلی تناقض دارد، حافظهٔ قبلی را با تاریخچه باطل یا به‌روزرسانی کن و مورد تازه را ثبت کن.
                 جزئیات در پیام کاربر آمده است.

@@ -1,7 +1,7 @@
-# Four-Role Orchestrator + Snitch Panel
+# Harness Tetralogy
 
-پلاگین/بستهٔ مستقل DeepSeek Harness برای اجرای چهارنقشی:
-مهندس، بازرس فقط‌خواندنی، روان‌شناس نهایی، ناظر بی‌صدا (Snitch) و منشی حافظه.
+پلاگین/بستهٔ مستقل DeepSeek Harness با چهار نقش:
+مهندس، روان‌شناس نهایی (Clinical Shrink)، ناظر بی‌صدا (Snitch) و منشی حافظه.
 
 این بسته هیچ فایل داخلی DSH را تغییر نمی‌دهد و فقط از APIها و اسلات‌های عمومی DSH استفاده می‌کند.
 
@@ -16,33 +16,33 @@
 
 داخل DeepSeek Harness از بخش Plugins گزینهٔ Add plugin را باز کن و این نشانی را بده:
 
-https://github.com/thisperplexityuser/dsh-four-role-orchestrator
+https://github.com/thisperplexityuser/harness-tetralogy
 
 فرم کوتاه آن هم پذیرفته می‌شود:
 
-github:thisperplexityuser/dsh-four-role-orchestrator
+github:thisperplexityuser/harness-tetralogy
 
 برای کار کامل، پلاگین حافظه را هم جداگانه از این نشانی نصب کن:
 
 https://github.com/thisperplexityuser/dsh-plastic-memory-four-role
 
-بعد از نصب، یک سشن جدید از حالت پیش‌فرض چهارنقشی بساز. برای پیام مستقیم به منشی هم می‌توانی در چت جدید حالت «منشی» را انتخاب کنی.
+بعد از نصب، یک سشن جدید از حالت پیش‌فرض Harness Tetralogy بساز. برای پیام مستقیم به منشی هم می‌توانی در چت جدید حالت «منشی» را انتخاب کنی.
 
 ## نصب
 
 فایل یا پوشهٔ بسته را روی همان ماشینی که DSH را اجرا می‌کند قرار بده و پروفایل واقعی خودت را بده. برای نسخهٔ وب معمولاً `web` است:
 
 ```sh
-dsh plugin --profile web add /absolute/path/to/dsh-four-role-orchestrator
+dsh plugin --profile web add /absolute/path/to/harness-tetralogy
 ```
 
 اگر از DeepSeek Harness Desktop استفاده می‌کنی، دستور را با لانچر `dsh` همراه همان Desktop و برای پروفایل `desktop` اجرا کن (یا بسته را از Plugin Management نصب کن):
 
 ```sh
-dsh plugin --profile desktop add /absolute/path/to/dsh-four-role-orchestrator
+dsh plugin --profile desktop add /absolute/path/to/harness-tetralogy
 ```
 
-بعد از نصب، DSH را دوباره اجرا کن. بسته به‌صورت bundle اضافه می‌شود و preset پیش‌فرض `four-role-main` را ثبت می‌کند.
+بعد از نصب، DSH را دوباره اجرا کن. بسته به‌صورت bundle اضافه می‌شود و preset پیش‌فرض با نام نمایشی `Harness Tetralogy Main` را ثبت می‌کند (شناسهٔ داخلی `four-role-main` برای سازگاری با نشست‌های قبلی حفظ شده است).
 
 ## بررسی نصب
 
@@ -50,24 +50,23 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-four-role-orchestrator
 dsh --profile web --dump-config
 ```
 
-در خروجی باید ردیف‌های `four-role-orchestrator`، `four-role-main` و presetهای چهارنقشی دیده شوند.
+در خروجی باید ردیف `harness-tetralogy` و presetهای Harness Tetralogy دیده شوند.
 
 سپس یک سشن جدید بساز. اگر نصب درست باشد:
 
-- preset پیش‌فرض `four-role-main` است
+- preset پیش‌فرض با نام نمایشی `Harness Tetralogy Main` است
 - در هدر سشن دکمهٔ `Snitch` دیده می‌شود
 - با زدن آن تب `Snitch reports` در سایدبار راست باز می‌شود
 - پیام‌های Snitch با قالب `ناظر: ...` و با فونت ایران‌یکان نمایش داده می‌شوند
 
 ## تنظیمات
 
-ردیف `four-role-orchestrator` در patch قابل override است. کلیدهای اصلی:
+ردیف `harness-tetralogy` در patch قابل override است. کلیدهای اصلی:
 
 - `maxTokens` (پیش‌فرض 200000000)
 - `maxSteps` (پیش‌فرض 60)
 - `narratorLogBatch` (پیش‌فرض 3)
-- `narratorTimeoutMs` (پیش‌فرض 25000)
-- `verifierTimeoutMs` (پیش‌فرض 150000)
+- `narratorTimeoutMs` (پیش‌فرض 120000)
 
 فایل‌های حالت به‌صورت پیش‌فرض در `$DSH_HOME/four-role-state/` ساخته می‌شوند؛ اگر `DSH_HOME` تعریف نشده باشد، `~/.dsh/four-role-state/` استفاده می‌شود (روی ویندوز یعنی `%USERPROFILE%\.dsh\four-role-state\`). برای تغییر مسیر حالت می‌توان از `FOUR_ROLE_STATE_DIR` یا `memDir` استفاده کرد. حافظهٔ منشی در `$DSH_HOME/memory/` ساخته می‌شود.
 
@@ -81,7 +80,7 @@ dsh --profile web --dump-config
 ## حذف
 
 ```sh
-dsh plugin --profile web remove dsh-four-role-orchestrator
+dsh plugin --profile web remove harness-tetralogy
 ```
 
 فایل‌های حالت را در صورت تمایل می‌توانید دستی از `~/.dsh/four-role-state/` پاک کنید.
@@ -89,10 +88,10 @@ dsh plugin --profile web remove dsh-four-role-orchestrator
 
 ## اتصال به حافظهٔ بلندمدت (Plastic Memory)
 
-از نسخهٔ 0.3.0 منشی چهارنقشی به‌جای دفترچهٔ فایل‌محور، از پلاگین Plastic Memory (نسخهٔ ترجمه‌شدهٔ محلی) استفاده می‌کند.
+از نسخهٔ 0.3.0 منشی Harness Tetralogy به‌جای دفترچهٔ فایل‌محور، از پلاگین Plastic Memory (نسخهٔ ترجمه‌شدهٔ محلی) استفاده می‌کند.
 
 - پلاگین حافظه باید جداگانه نصب باشد؛ این بسته آن را در خودش ادغام نمی‌کند.
 - منشی با ابزارهای حافظه کار می‌کند، نه ابزار فایل؛ برای همین پریست منشی فقط ابزارهای حافظه را می‌بیند.
-- درخواست کاربر، کار مهندس (متن، فکر، فراخوانی ابزار، نتیجه)، حکم بازرس و پاسخ نهایی در بسته‌های کوتاه به منشی می‌رسد و منشی در طول کار و پایان کار ثبت می‌کند.
+- درخواست کاربر، کار مهندس (متن، فکر، فراخوانی ابزار، نتیجه) و پاسخ نهایی در بسته‌های کوتاه به منشی می‌رسد و منشی در طول کار و پایان کار ثبت می‌کند.
 - تزریق حافظه به مهندس و روان‌شناس از طریق خود پلاگین حافظه انجام می‌شود؛ دفترچهٔ قدیمی دیگر خوانده یا تزریق نمی‌شود.
 - نسخهٔ حافظه باید وصلهٔ «منشی مورداعتماد» را داشته باشد تا منشی بتواند مستقیم و بدون تأیید دستی در حافظه بنویسد.
