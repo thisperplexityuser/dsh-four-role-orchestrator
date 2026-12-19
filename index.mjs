@@ -252,8 +252,7 @@ export function apply(ctx, config = {}) {
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
   const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 25000)
   const digestChars = Number(config?.digestChars ?? 9000)
-  const secBatch = Number(config?.secBatch ?? 10)
-  const secDebounceMs = Number(config?.secDebounceMs ?? 45000)
+  const secIntervalMs = Number(config?.secIntervalMs ?? 600000)
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
   const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
@@ -709,19 +708,18 @@ export function apply(ctx, config = {}) {
     return parts.join('\n')
   }
 
-  async function maybeSecretary(sid, force = false) {
+  async function maybeSecretary(sid) {
     if (secRunning.has(sid)) return
     const agent = ctx.agents.get(sid)
     if (!agent) return
     const sec = loadSec()
     const s = sec.sessions[sid]
     if (!s || !s.pending || !s.pending.length) return
-    const st = loadState(sid)
-    const phase = (st && st.phase) || 'idle'
     const now = Date.now()
-    const idleFor = now - (s.lastActivityAt || 0)
+    const oldestPendingAt = Number(s.pending[0] && s.pending[0].at) || now
     if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
-    const ready = force || phase === 'idle' || s.pending.length >= secBatch || idleFor >= secDebounceMs
+    // Time-based only: one wake per secIntervalMs since the oldest unsent item.
+    const ready = (now - oldestPendingAt) >= secIntervalMs
     if (!ready) return
     secRunning.add(sid)
     let ok = false
@@ -761,8 +759,8 @@ ${packet}
 قوانین:
 - فقط از ابزارهای جست‌وجو و ثبت حافظه استفاده کن. فایل جداگانه نساز و چیزی را با ابزار فایل ویرایش نکن.
 - پیش از ثبت هر نکتهٔ مهم، با جست‌وجوی حافظه بررسی کن که مورد تکراری یا تصمیم قبلی وجود دارد یا نه.
-- ثبت کن: تصمیم‌های قطعی، ترجیح‌ها و قواعد کاربر، قراردادها و محدودیت‌ها، وضعیت پروژه، کارهای انجام‌شده یا باقی‌مانده، اعداد و تاریخ‌های مهم، مسیرهای مهم، درس‌ها و اشتباه‌های تکرارشدنی.
-- ثبت نکن: کارهای زودگذر، حدس‌ها، حرف‌های نامطمئن، متن طولانی خام و اطلاعاتی که ارزش تصمیم‌گیری بعدی ندارد.
+- فقط چیزهای مهم و پایدار را ثبت کن: تصمیم‌های قطعی یا تغییر تصمیم، توافق‌ها و دستورهای صریح کاربر، قواعد و محدودیت‌ها، نتیجه‌های نهایی مهم، اعداد و تاریخ‌ها و مسیرهای سرنوشت‌ساز، و درس‌های تکرارشدنی.
+- کارهای ریز و روتین را ثبت نکن: ساختن یا خواندن یا ویرایش عادی فایل، اجرای دستور معمولی، تست‌های عادی، گام‌های میانی، گزارش پیشرفت کوتاه، حدس‌ها، حرف‌های نامطمئن و متن خام طولانی. اگر بسته فقط همین کارهای روتین را دارد یا تصمیم مهم تازه‌ای ندارد، فقط بنویس: هیچ
 - عدد، تاریخ، نام فایل، مسیر و نام ابزار را عیناً نقل کن؛ چیزی از خودت اضافه یا اصلاح نکن.
 - نوع و دامنهٔ حافظه را درست بده. دامنهٔ پیش‌فرض همان workspace همین گفتگو است؛ دامنهٔ global فقط برای اطلاعات مربوط به همهٔ پروژه‌ها یا وقتی کاربر صریحاً خواسته باشد.
 - اگر تصمیم یا اطلاعات قبلی عوض شده یا باطل شده، حافظهٔ قبلی را با تاریخچه باطل یا به‌روزرسانی کن و مورد تازه را ثبت کن تا تناقض نماند.
@@ -1117,7 +1115,6 @@ ${packet}
       st.triggerId = null
       saveState(sid, st)
       applyPhase(agent, 'engineer')
-      void maybeSecretary(sid, true)
       const pending = st.pendingUserPrompts || []
       if (pending.length) {
         const next = pending.shift()
