@@ -261,7 +261,7 @@ export function apply(ctx, config = {}) {
   const secNormalRatePerMin = Number(config?.secNormalRatePerMin ?? 0.4)
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
-  const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
+  const secTimeoutMs = Number(config?.secretaryTimeoutMs ?? config?.secTimeoutMs ?? 180000)
   const pendingCall = new Map()
 
   const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
@@ -277,6 +277,8 @@ export function apply(ctx, config = {}) {
     shrink: 'medium',
     secretary: 'medium',
   }
+  const ROLE_KEYS = ['engineer', 'narrator', 'verifier', 'shrink', 'secretary']
+  const EFFORT_OPTIONS = ['low', 'medium', 'high', 'xhigh', 'max']
 
   function configuredEffort(role) {
     const raw = config?.[role + 'ReasoningEffort']
@@ -287,8 +289,60 @@ export function apply(ctx, config = {}) {
     return value
   }
 
-  function applyModelEffort(agent, role) {
-    const effort = configuredEffort(role)
+  function defaultRoleSettings() {
+    return {
+      engineer: { enabled: true, reasoningEffort: configuredEffort('engineer'), timeoutMs: Number(config?.engineerTimeoutMs ?? 0) },
+      narrator: { enabled: true, reasoningEffort: configuredEffort('narrator'), timeoutMs: narratorTimeoutMs },
+      verifier: { enabled: true, reasoningEffort: configuredEffort('verifier'), timeoutMs: verifierTimeoutMs },
+      shrink: { enabled: true, reasoningEffort: configuredEffort('shrink'), timeoutMs: Number(config?.shrinkTimeoutMs ?? 0) },
+      secretary: { enabled: true, reasoningEffort: configuredEffort('secretary'), timeoutMs: secTimeoutMs },
+    }
+  }
+
+  function normalizeRoleSettings(input, base) {
+    const source = input && typeof input === 'object' ? input : {}
+    const result = {}
+    for (const role of ROLE_KEYS) {
+      const fallback = base[role] || {}
+      const raw = source[role] && typeof source[role] === 'object' ? source[role] : {}
+      const enabled = role === 'engineer'
+        ? true
+        : (typeof raw.enabled === 'boolean' ? raw.enabled : fallback.enabled !== false)
+      let effort = String(fallback.reasoningEffort || '').toLowerCase()
+      if (typeof raw.reasoningEffort === 'string') {
+        const candidate = raw.reasoningEffort.trim().toLowerCase()
+        if (EFFORT_OPTIONS.includes(candidate)) effort = candidate
+      }
+      let timeoutMs = Number(fallback.timeoutMs ?? 0)
+      if (raw.timeoutMs !== undefined && Number.isFinite(Number(raw.timeoutMs))) {
+        const candidate = Math.round(Number(raw.timeoutMs))
+        const minAllowed = (role === 'engineer' || role === 'shrink') ? 0 : 1000
+        if (candidate >= minAllowed && candidate <= 14400000) {
+          if (candidate === 0 && minAllowed > 0) {
+            // zero means disabled only for main phases; subagent roles need a real limit
+          } else timeoutMs = candidate
+        }
+      }
+      result[role] = { enabled, reasoningEffort: effort, timeoutMs }
+    }
+    return result
+  }
+
+  function effectiveRoleSettings(st) {
+    return normalizeRoleSettings(st && st.roleSettings, defaultRoleSettings())
+  }
+
+  function roleEnabled(st, role) {
+    return effectiveRoleSettings(st)[role]?.enabled !== false
+  }
+
+  function roleTimeoutMs(st, role) {
+    return Number(effectiveRoleSettings(st)[role]?.timeoutMs || 0)
+  }
+
+  function applyModelEffort(agent, role, st) {
+    const settings = effectiveRoleSettings(st || loadState(agent && agent.id))
+    const effort = settings[role] && settings[role].reasoningEffort
     if (!effort) return
     try {
       const model = agent && agent.model
@@ -301,8 +355,9 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function roleAgentOptions(agent, role) {
-    const effort = configuredEffort(role)
+  function roleAgentOptions(agent, role, st) {
+    const settings = effectiveRoleSettings(st || loadState(agent && agent.id))
+    const effort = settings[role] && settings[role].reasoningEffort
     if (!effort) return undefined
     try {
       const model = agent && agent.model
@@ -314,6 +369,36 @@ export function apply(ctx, config = {}) {
       logWarn(role + ' role option lookup failed: ' + String(error))
     }
     return { reasoningEffort: effort }
+  }
+
+  const roleTimers = new Map()
+  function roleTimerKey(sid, role) { return sid + ':' + role }
+  function clearRoleTimeout(sid, role) {
+    const key = roleTimerKey(sid, role)
+    const timer = roleTimers.get(key)
+    if (timer) { try { clearTimeout(timer) } catch {} roleTimers.delete(key) }
+  }
+  function clearAllRoleTimeouts(sid) {
+    for (const role of ROLE_KEYS) clearRoleTimeout(sid, role)
+  }
+  function armRoleTimeout(agent, sid, role, timeoutMs) {
+    clearRoleTimeout(sid, role)
+    const ms = Number(timeoutMs) || 0
+    if (ms <= 0) return
+    const key = roleTimerKey(sid, role)
+    const timer = setTimeout(() => {
+      roleTimers.delete(key)
+      const cur = loadState(sid)
+      if (!cur) return
+      if (role === 'engineer' && cur.phase !== 'engineer') return
+      if (role === 'shrink' && cur.phase !== 'shrink') return
+      logWarn(role + ' timeout after ' + ms + 'ms')
+      try {
+        if (agent && agent.status === 'running') agent.cancel({ kind: 'hook', reason: 'four-role ' + role + ' timeout' })
+      } catch (error) { logWarn(role + ' timeout cancel failed: ' + String(error)) }
+    }, ms)
+    try { timer.unref?.() } catch {}
+    roleTimers.set(key, timer)
   }
 
   function narratorSnapshot(request) {
@@ -368,6 +453,81 @@ export function apply(ctx, config = {}) {
     }), 'four-role: narrator snapshot route')
   } catch (error) {
     logWarn('narrator snapshot route failed: ' + String(error))
+  }
+
+  function settingsSnapshot(request) {
+    let sid = ''
+    try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return { ok: false, error: 'invalid sessionId' }
+    const agent = ctx.agents.get(sid)
+    const st = loadState(sid)
+    const isFourRole = !!(agent && isMain(agent)) || !!(st && st.schemaVersion === SCHEMA_VERSION && st.preset === MAIN_PRESET)
+    return {
+      ok: true,
+      sessionId: sid,
+      isFourRole,
+      phase: (st && st.phase) || 'idle',
+      roles: effectiveRoleSettings(st),
+      effortOptions: EFFORT_OPTIONS,
+      updatedAt: Date.now(),
+    }
+  }
+
+  try {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: '/api/four-role/settings',
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const headers = { 'cache-control': 'no-store' }
+        try {
+          if (request.method === 'GET' || request.method === 'HEAD') {
+            const payload = settingsSnapshot(request)
+            if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+            if (!payload.ok) return Response.json({ ok: false, error: payload.error }, { status: 400, headers })
+            return Response.json(payload, { headers })
+          }
+          if (request.method !== 'POST') return Response.json({ ok: false, error: 'method not allowed' }, { status: 405, headers })
+          let body = null
+          try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
+          const sid = String(body && body.sessionId || '')
+          if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return Response.json({ ok: false, error: 'invalid sessionId' }, { status: 400, headers })
+          const agent = ctx.agents.get(sid)
+          const cur = loadState(sid)
+          const isFourRole = !!(agent && isMain(agent)) || !!(cur && cur.schemaVersion === SCHEMA_VERSION && cur.preset === MAIN_PRESET)
+          if (!isFourRole || !cur || cur.schemaVersion !== SCHEMA_VERSION) {
+            return Response.json({ ok: false, error: 'not a four-role session' }, { status: 404, headers })
+          }
+          const next = normalizeRoleSettings(body && body.roles, effectiveRoleSettings(cur))
+          cur.roleSettings = next
+          saveState(sid, cur)
+          if (agent) {
+            if (cur.phase === 'engineer' || cur.phase === 'shrink') applyModelEffort(agent, cur.phase, cur)
+            if (cur.phase === 'engineer') {
+              clearRoleTimeout(sid, 'engineer')
+              armRoleTimeout(agent, sid, 'engineer', roleTimeoutMs(cur, 'engineer'))
+            } else if (cur.phase === 'shrink') {
+              clearRoleTimeout(sid, 'shrink')
+              armRoleTimeout(agent, sid, 'shrink', roleTimeoutMs(cur, 'shrink'))
+            }
+          }
+          return Response.json({
+            ok: true,
+            sessionId: sid,
+            isFourRole: true,
+            phase: cur.phase || 'idle',
+            roles: effectiveRoleSettings(cur),
+            effortOptions: EFFORT_OPTIONS,
+            updatedAt: Date.now(),
+          }, { headers })
+        } catch (error) {
+          logWarn('role settings route failed: ' + String(error))
+          return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
+        }
+      },
+    }), 'four-role: role settings route')
+  } catch (error) {
+    logWarn('role settings route failed: ' + String(error))
   }
 
   // Boot recovery: an interrupted task never resumes by itself.
@@ -431,6 +591,7 @@ export function apply(ctx, config = {}) {
   }
 
   function disposeAgent(agent) {
+    try { clearAllRoleTimeouts(agent.id) } catch {}
     const prev = phaseByAgent.get(agent.id)
     if (!prev) return
     try { prev.promptDispose?.() } catch {}
@@ -482,7 +643,8 @@ export function apply(ctx, config = {}) {
     try {
       const prompt = buildVerifierPrompt(st)
       const ac = new AbortController()
-      const verifierOptions = roleAgentOptions(agent, 'verifier')
+      const verifierOptions = roleAgentOptions(agent, 'verifier', st)
+      const verifierTimeoutMsNow = roleTimeoutMs(st, 'verifier') || verifierTimeoutMs
       activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -502,7 +664,7 @@ export function apply(ctx, config = {}) {
       }
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
       const timeoutPromise = new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ __timeout: true }), verifierTimeoutMs)
+        timer = setTimeout(() => resolve({ __timeout: true }), verifierTimeoutMsNow)
       })
       const result = await Promise.race([resultPromise, timeoutPromise])
       if (result && result.__timeout) {
@@ -553,8 +715,34 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  function finishWithoutShrink(agent, st) {
+    const sid = agent.id
+    clearRoleTimeout(sid, 'engineer')
+    clearRoleTimeout(sid, 'shrink')
+    st.verdict = 'VERIFIER: skipped (shrink disabled)'
+    st.phase = 'idle'
+    st.finishedAt = Date.now()
+    st.triggerId = null
+    saveState(sid, st)
+    applyPhase(agent, 'engineer')
+    const pending = st.pendingUserPrompts || []
+    if (pending.length) {
+      const next = pending.shift()
+      saveState(sid, st)
+      setTimeout(() => {
+        const cur = loadState(sid)
+        if (!cur || cur.phase !== 'idle') return
+        const ag = ctx.agents.get(sid)
+        if (!ag) return
+        try { ag.followup(makeUserMessage(next.text || '')) } catch (error) { logWarn('pending prompt replay failed: ' + String(error)) }
+      }, 80)
+    }
+  }
+
   function startShrink(agent, st, verdict) {
     const sid = agent.id
+    if (!roleEnabled(st, 'shrink')) { finishWithoutShrink(agent, st); return }
+    clearRoleTimeout(sid, 'engineer')
     st.phase = 'shrink'
     st.verdict = verdict || (st.stopped ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped')
     recordSecEvent(sid, 'verifier', st.verdict, Date.now())
@@ -563,6 +751,7 @@ export function apply(ctx, config = {}) {
     st.triggerId = null
     saveState(sid, st)
     applyPhase(agent, 'shrink')
+    armRoleTimeout(agent, sid, 'shrink', roleTimeoutMs(st, 'shrink'))
     const notice = makeNoticeMessage('[درون‌سیستمی] نوبت روان‌شناس')
     const trigger = makeUserMessage('[four-role phase trigger]')
     st.internalNoticeIds = [...(st.internalNoticeIds || []), notice.id]
@@ -638,6 +827,7 @@ export function apply(ctx, config = {}) {
     const sid = st.userSessionId
     const agent = ctx.agents.get(sid)
     if (!agent) { d.narratorInFlight = false; return }
+    if (!roleEnabled(st, 'narrator')) { d.narratorInFlight = false; return }
     const triggeredLogCount = d.logCount || 0
     d.narratorInFlight = true
     saveState(sid, st)
@@ -646,7 +836,8 @@ export function apply(ctx, config = {}) {
       const digest = digestText(st, digestChars)
       const prompt = `[خلاصه وضعیت مهندس]\n${digest}\n\n[دستور]\nتو ناظر این کار هستی. همین الان ۳ خط تازه از افکار یا فراخوانی ابزار یا خروجی مهندس (بر اساس همان چیزی که در رابط کاربری نمایش داده می‌شود) گذشته است. یک پیام فارسی دقیق، روشن و نسبتاً کامل در ۳ تا ۵ جمله بنویس. بگو چه ابزاری اجرا شد، با چه ورودی یا هدفی، نتیجه‌اش چه بود، و الان مهندس مشغول چه کاری است. فقط از اطلاعات همین خلاصه استفاده کن؛ چیزی از خودت اضافه نکن. عدد، مسیر، نام ابزار و خروجی مهم را عیناً نقل کن. هرگز فقط بنویس SILENT؛ همیشه یک گزارش کوتاه اما دقیق بنویس.`
       const ac = new AbortController()
-      const narratorOptions = roleAgentOptions(agent, 'narrator')
+      const narratorOptions = roleAgentOptions(agent, 'narrator', st)
+      const narratorTimeoutMsNow = roleTimeoutMs(st, 'narrator') || narratorTimeoutMs
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -658,10 +849,10 @@ export function apply(ctx, config = {}) {
         ...(narratorOptions ? { agentOptions: narratorOptions } : {}),
       })
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
-      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMs) })
+      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMsNow) })
       const result = await Promise.race([resultPromise, timeoutPromise])
       if (!result || result.__timeout) {
-        logWarn('narrator timeout after ' + narratorTimeoutMs + 'ms')
+        logWarn('narrator timeout after ' + narratorTimeoutMsNow + 'ms')
         try { activation.dispose?.() } catch {}
         d.lastNarratorAt = Date.now()
         d.lastNarratorLogCount = triggeredLogCount
@@ -728,6 +919,8 @@ export function apply(ctx, config = {}) {
   }
 
   function recordSecEvent(sid, kind, text, at = Date.now()) {
+    const stateNow = loadState(sid)
+    if (!stateNow || stateNow.schemaVersion !== SCHEMA_VERSION || !roleEnabled(stateNow, 'secretary')) return
     const t = String(text ?? '').trim()
     if (!t) return
     const clipped = trunc(t, SEC_KIND_LIMITS[kind] || 1800)
@@ -777,6 +970,7 @@ export function apply(ctx, config = {}) {
     if (!s || !s.pending || !s.pending.length) return
     const now = Date.now()
     const st = loadState(sid)
+    if (!st || st.schemaVersion !== SCHEMA_VERSION || !roleEnabled(st, 'secretary')) return
     const phaseActive = !!(st && st.phase && st.phase !== 'idle')
     const oldestPendingAt = Number(s.pending[0] && s.pending[0].at) || now
     if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
@@ -840,7 +1034,8 @@ ${packet}
     try {
       const ac = new AbortController()
       const parentCwd = (agent && agent.session && agent.session.header && agent.session.header.cwd) || process.cwd()
-      const secretaryOptions = roleAgentOptions(agent, 'secretary')
+      const secretaryOptions = roleAgentOptions(agent, 'secretary', st)
+      const secretaryTimeoutMsNow = roleTimeoutMs(st, 'secretary') || secTimeoutMs
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
@@ -858,7 +1053,7 @@ ${packet}
         try { child.session.append('sandbox/mode', { mode: 'workspace-write' }) } catch (error) { logWarn('secretary sandbox: ' + String(error)) }
       }
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
-      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), secTimeoutMs) })
+      const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), secretaryTimeoutMsNow) })
       const result = await Promise.race([resultPromise, timeoutPromise])
       if (!result || result.__timeout) {
         try { activation.dispose?.() } catch {}
@@ -888,7 +1083,7 @@ ${packet}
       void maybeSecretary(sidKey)
       if (st0.phase !== 'engineer') continue
       const d = ensureDigest(st0)
-      if (d.narratorInFlight) continue
+      if (d.narratorInFlight || !roleEnabled(st0, 'narrator')) continue
       if (((d.logCount || 0) - (d.lastNarratorLogCount || 0)) < narratorLogBatch) continue
       void wakeNarrator(st0)
     }
@@ -930,6 +1125,8 @@ ${packet}
       }
       saveState(sid, fresh)
       applyPhase(agent, 'engineer')
+      clearRoleTimeout(sid, 'shrink')
+      armRoleTimeout(agent, sid, 'engineer', roleTimeoutMs(fresh, 'engineer'))
       return next()
     }
 
@@ -1160,14 +1357,19 @@ ${packet}
     const reason = data.reason || {}
 
     if (st.phase === 'engineer') {
+      clearRoleTimeout(sid, 'engineer')
       st.engineerTurnEndReason = reason
       if (reason.kind === 'aborted') st.stopped = reason.reason?.kind || 'user'
       if (!st.engineerReport) st.engineerReport = fallbackReport(st)
       saveState(sid, st)
-      if (st.capHit) {
+      if (!roleEnabled(st, 'shrink')) {
+        finishWithoutShrink(agent, st)
+      } else if (st.capHit) {
         startShrink(agent, st, 'VERIFIER: skipped (cap hit: ' + st.capHit.kind + ')')
       } else if (reason.kind !== 'completed') {
         startShrink(agent, st, reason.kind === 'aborted' ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped (engineer ' + reason.kind + ')')
+      } else if (!roleEnabled(st, 'verifier')) {
+        startShrink(agent, st, 'VERIFIER: skipped (disabled)')
       } else if ((st.toolCalls || 0) === 0) {
         startShrink(agent, st, 'VERIFIER: skipped (0 tools used)')
       } else {
@@ -1177,6 +1379,7 @@ ${packet}
     }
 
     if (st.phase === 'shrink') {
+      clearRoleTimeout(sid, 'shrink')
       const warnings = checkNumericFidelity(st)
       if (warnings.length) {
         st.numericWarnings = warnings

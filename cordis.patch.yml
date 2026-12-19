@@ -14,6 +14,8 @@
         narratorReasoningEffort: high
         verifierReasoningEffort: medium
         secretaryReasoningEffort: medium
+        engineerTimeoutMs: 0
+        shrinkTimeoutMs: 0
         verifierTimeoutMs: 150000
         secVeryHotIntervalMs: 600000
         secHotIntervalMs: 900000

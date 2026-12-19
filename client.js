@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
     const TAB_ID = 'dsh-four-role-orchestrator/narrator'
     const KIND = 'fourRoleNarrator'
     const API = '/api/four-role/narrator'
+    const SETTINGS_API = '/api/four-role/settings'
     const POLL_MS = 2000
     const PHASE_LABELS = { engineer: 'Engineer', verifier: 'Verifier', shrink: 'Shrink', idle: 'Ready' }
 
@@ -369,8 +370,297 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const ROLE_ROWS = [
+      { key: 'engineer', label: 'Engineer', main: true },
+      { key: 'narrator', label: 'Narrator', main: false },
+      { key: 'verifier', label: 'Verifier', main: false },
+      { key: 'shrink', label: 'Shrink', main: false },
+      { key: 'secretary', label: 'Secretary', main: false },
+    ]
+    const ROLE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+    async function fetchRoleSettings(sessionId) {
+      const res = await fetch(SETTINGS_API + '?sessionId=' + encodeURIComponent(sessionId), {
+        method: 'GET', credentials: 'same-origin', cache: 'no-store',
+      })
+      if (!res.ok) throw new Error('settings HTTP ' + res.status)
+      return res.json()
+    }
+
+    async function saveRoleSettings(sessionId, roles) {
+      const res = await fetch(SETTINGS_API, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId, roles }),
+      })
+      if (!res.ok) throw new Error('settings HTTP ' + res.status)
+      return res.json()
+    }
+
+    function RoleSettingsIcon() {
+      return h(
+        'svg',
+        {
+          width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': 'true', style: { display: 'block' },
+        },
+        h('line', { x1: 4, y1: 6, x2: 20, y2: 6 }),
+        h('circle', { cx: 9, cy: 6, r: 2 }),
+        h('line', { x1: 4, y1: 12, x2: 20, y2: 12 }),
+        h('circle', { cx: 15, cy: 12, r: 2 }),
+        h('line', { x1: 4, y1: 18, x2: 20, y2: 18 }),
+        h('circle', { cx: 10, cy: 18, r: 2 }),
+      )
+    }
+
+    function RoleSettingsButton(props) {
+      const sessionId = props && props.sessionId
+      const checkFourRole = props && props.checkFourRole
+      const subscribeFourRole = props && props.subscribeFourRole
+      const [visible, setVisible] = React.useState(() => !!(checkFourRole && sessionId && checkFourRole(sessionId)))
+      const [open, setOpen] = React.useState(false)
+      const [roles, setRoles] = React.useState(null)
+      const [efforts, setEfforts] = React.useState(ROLE_EFFORTS)
+      const [loading, setLoading] = React.useState(false)
+      const [saving, setSaving] = React.useState(false)
+      const [saved, setSaved] = React.useState(false)
+      const [error, setError] = React.useState('')
+      const [pos, setPos] = React.useState({ top: 64, right: 16 })
+      const btnRef = React.useRef(null)
+
+      React.useEffect(() => {
+        const update = () => {
+          if (sessionId && typeof checkFourRole === 'function') setVisible(!!checkFourRole(sessionId))
+          else setVisible(false)
+        }
+        update()
+        let off = null
+        try { if (typeof subscribeFourRole === 'function') off = subscribeFourRole(update) } catch {}
+        return () => { try { if (typeof off === 'function') off() } catch {} }
+      }, [sessionId, checkFourRole, subscribeFourRole])
+
+      React.useEffect(() => {
+        if (!open || !sessionId) return
+        let cancelled = false
+        setLoading(true)
+        setError('')
+        setSaved(false)
+        fetchRoleSettings(sessionId).then((data) => {
+          if (cancelled) return
+          if (data && data.ok) {
+            setRoles(data.roles || {})
+            setEfforts(Array.isArray(data.effortOptions) && data.effortOptions.length ? data.effortOptions : ROLE_EFFORTS)
+          } else {
+            setError('Cannot load settings')
+          }
+        }).catch(() => {
+          if (!cancelled) setError('Cannot load settings')
+        }).finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+        return () => { cancelled = true }
+      }, [open, sessionId])
+
+      React.useEffect(() => {
+        if (!open || typeof document === 'undefined') return undefined
+        const onKey = (event) => { if (event && event.key === 'Escape') setOpen(false) }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [open])
+
+      if (!visible) return null
+
+      const updateRole = (role, patch) => {
+        setRoles((prev) => {
+          const current = Object.assign({}, (prev || {}), {
+            [role]: Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (prev || {})[role] || {}, patch),
+          })
+          return current
+        })
+        setSaved(false)
+      }
+
+      const openPopup = () => {
+        try {
+          const rect = btnRef.current && btnRef.current.getBoundingClientRect
+            ? btnRef.current.getBoundingClientRect() : null
+          if (rect && typeof window !== 'undefined') {
+            setPos({
+              top: Math.max(8, Math.round(rect.bottom + 8)),
+              right: Math.max(12, Math.round(window.innerWidth - rect.right)),
+            })
+          }
+        } catch {}
+        setOpen((v) => !v)
+      }
+
+      const onSave = async () => {
+        if (!sessionId || !roles) return
+        setSaving(true)
+        setError('')
+        try {
+          const data = await saveRoleSettings(sessionId, roles)
+          if (data && data.ok) {
+            setRoles(data.roles || roles)
+            setSaved(true)
+          } else {
+            setError('Save failed')
+          }
+        } catch {
+          setError('Save failed')
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      const border = 'var(--dsw-alias-border-l4, rgba(128,128,128,0.25))'
+      const muted = 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.85))'
+      const primary = 'var(--dsw-alias-label-primary, inherit)'
+      const fieldBg = 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.08))'
+
+      const popup = open ? h(
+        React.Fragment,
+        null,
+        h('div', {
+          'data-four-role-settings-backdrop': '',
+          onClick: () => setOpen(false),
+          style: { position: 'fixed', inset: 0, zIndex: 2147483000, background: 'transparent' },
+        }),
+        h(
+          'div',
+          {
+            role: 'dialog',
+            'aria-label': 'Role settings',
+            'data-four-role-role-settings-popup': '',
+            dir: 'ltr',
+            onClick: (event) => { if (event && event.stopPropagation) event.stopPropagation() },
+            style: {
+              position: 'fixed', top: pos.top + 'px', right: pos.right + 'px',
+              width: 'min(390px, calc(100vw - 24px))',
+              maxHeight: 'min(620px, calc(100vh - 24px))', overflowY: 'auto',
+              zIndex: 2147483001,
+              background: 'var(--dsw-alias-bg-layer-1, var(--background, #ffffff))',
+              color: primary,
+              border: '0.5px solid ' + border,
+              borderRadius: '10px',
+              boxShadow: '0 10px 32px rgba(0,0,0,0.28)',
+              padding: '12px',
+              fontFamily: "'IRANYekan','Segoe UI',Tahoma,sans-serif",
+              textAlign: 'left',
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' } },
+            h('div', { style: { fontSize: '13px', fontWeight: 700 } }, 'Role settings'),
+            h('button', {
+              type: 'button', onClick: () => setOpen(false), title: 'Close', 'aria-label': 'Close',
+              style: { border: 'none', background: 'transparent', color: muted, cursor: 'pointer', fontSize: '16px', lineHeight: 1 },
+            }, '×'),
+          ),
+          h('div', { style: { fontSize: '10px', color: muted, marginBottom: '8px', lineHeight: 1.5 } },
+            'Per-session settings. Engineer is fixed as the main role. Timeout 0 means no limit for Engineer and Shrink.'),
+          loading ? h('div', { style: { fontSize: '12px', color: muted, padding: '12px 0' } }, 'Loading...') : null,
+          error ? h('div', { style: { fontSize: '11px', color: '#d9534f', margin: '6px 0' } }, error) : null,
+          !loading && roles ? ROLE_ROWS.map((row) => {
+            const value = Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (roles[row.key] || {}))
+            const timeoutSeconds = Math.max(0, Math.round(Number(value.timeoutMs || 0) / 1000))
+            const disabled = saving
+            return h(
+              'div',
+              { key: row.key, style: { padding: '8px 0', borderTop: '0.5px solid ' + border } },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '5px' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600 } }, row.label),
+                h(
+                  'label',
+                  { style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: muted, cursor: row.main ? 'default' : 'pointer' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: row.main ? true : !!value.enabled,
+                    disabled: row.main || disabled,
+                    'data-four-role-enabled': row.key,
+                    onChange: (event) => updateRole(row.key, { enabled: !!event.target.checked }),
+                    style: { margin: 0, width: '13px', height: '13px' },
+                  }),
+                  row.main ? 'Main role' : 'Enabled',
+                ),
+              ),
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                h('span', { style: { fontSize: '10px', color: muted, width: '48px' } }, 'Reasoning'),
+                h(
+                  'select',
+                  {
+                    value: value.reasoningEffort || 'medium',
+                    disabled,
+                    'data-four-role-effort': row.key,
+                    onChange: (event) => updateRole(row.key, { reasoningEffort: event.target.value }),
+                    style: { flex: '1 1 auto', minWidth: 0, height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', fontFamily: 'inherit' },
+                  },
+                  efforts.map((effort) => h('option', { key: effort, value: effort }, effort)),
+                ),
+                h('span', { style: { fontSize: '10px', color: muted, width: '52px', textAlign: 'right' } }, 'Timeout'),
+                h('input', {
+                  type: 'number', min: row.main || row.key === 'shrink' ? 0 : 5, step: 1,
+                  value: timeoutSeconds,
+                  disabled,
+                  'data-four-role-timeout': row.key,
+                  onChange: (event) => {
+                    const sec = Number(event.target.value)
+                    if (Number.isFinite(sec)) updateRole(row.key, { timeoutMs: Math.max(0, Math.round(sec * 1000)) })
+                  },
+                  style: { width: '54px', height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', padding: '0 4px', boxSizing: 'border-box', fontFamily: 'inherit' },
+                }),
+                h('span', { style: { fontSize: '10px', color: muted } }, 's'),
+              ),
+            )
+          }) : null,
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', marginTop: '10px', paddingTop: '10px', borderTop: '0.5px solid ' + border } },
+            saved ? h('span', { style: { fontSize: '10px', color: '#2e8b57', marginRight: 'auto' } }, 'Saved') : null,
+            h('button', {
+              type: 'button', onClick: () => setOpen(false), disabled: saving,
+              style: { height: '26px', padding: '0 10px', borderRadius: '6px', border: '0.5px solid ' + border, background: 'transparent', color: primary, font: 'inherit', fontSize: '11px', cursor: 'pointer' },
+            }, 'Cancel'),
+            h('button', {
+              type: 'button', onClick: onSave, disabled: saving || loading || !roles,
+              style: { height: '26px', padding: '0 12px', borderRadius: '6px', border: '0.5px solid ' + border, background: 'var(--dsw-alias-brand-primary, #4a9eff)', color: '#fff', font: 'inherit', fontSize: '11px', fontWeight: 600, cursor: saving ? 'default' : 'pointer', opacity: saving || loading || !roles ? 0.5 : 1 },
+            }, saving ? 'Saving...' : 'Save'),
+          ),
+        ),
+      ) : null
+
+      return h(
+        React.Fragment,
+        null,
+        h('button', {
+          type: 'button',
+          ref: btnRef,
+          'data-four-role-role-settings-toggle': '',
+          title: 'Role settings',
+          'aria-label': 'Role settings',
+          onClick: openPopup,
+          style: {
+            height: '28px', width: '30px', padding: 0, margin: '0 2px',
+            display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            borderRadius: '6px',
+            border: '0.5px solid var(--dsw-alias-border-l4, rgba(128,128,128,0.3))',
+            background: open ? 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.12))' : 'transparent',
+            color: 'inherit', cursor: 'pointer', flex: '0 0 auto',
+          },
+        }, h(RoleSettingsIcon, null)),
+        popup,
+      )
+    }
+
     const SafeNarratorPanel = safe(NarratorPanel)
     const SafeNarratorToggle = safe(NarratorToggle)
+    const SafeRoleSettingsButton = safe(RoleSettingsButton)
     const SafeNarratorTabTitle = safe(NarratorTabTitle)
 
     function apply(ctx) {
@@ -457,6 +747,19 @@ window.__ModuleLoader__.load({
           }),
         }, SafeNarratorToggle)),
         'four-role: Snitch header toggle',
+      )
+
+      ctx.effect(
+        () => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities',
+          id: 'four-role-role-settings',
+          order: -4,
+          inject: () => ({
+            checkFourRole: isFourRoleSession,
+            subscribeFourRole: subscribeFourRole,
+          }),
+        }, SafeRoleSettingsButton)),
+        'four-role: role settings header',
       )
     }
 
