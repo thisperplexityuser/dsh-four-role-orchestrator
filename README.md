@@ -24,7 +24,7 @@ github:thisperplexityuser/harness-tetralogy
 
 برای کار کامل، پلاگین حافظه را هم جداگانه از این نشانی نصب کن:
 
-https://github.com/thisperplexityuser/dsh-plastic-memory-four-role
+https://github.com/thisperplexityuser/plastic-tetralogy-memory
 
 بعد از نصب، یک سشن جدید از حالت پیش‌فرض Harness Tetralogy بساز. برای پیام مستقیم به منشی هم می‌توانی در چت جدید حالت «منشی» را انتخاب کنی.
 
