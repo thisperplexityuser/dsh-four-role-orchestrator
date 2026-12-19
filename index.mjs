@@ -1215,12 +1215,60 @@ ${packet}
     })
   }
 
+  function childRolePreset(sid) {
+    try {
+      const ag = ctx.agents.get(sid)
+      const preset = ag && ag.session && ag.session.header && ag.session.header.agentPreset
+      return preset === 'narrator' || preset === 'secretary' ? preset : null
+    } catch {
+      return null
+    }
+  }
+
+  // CUA (Computer Use) registers cua_run_code in its own agent scope, so
+  // tools.restrict() in agent/created cannot hide it. Trim child-role
+  // requests at the last moment instead: narrator sees no tools, secretary
+  // sees only memory tools; engineer keeps everything, including CUA.
+  function filterChildRoleRequest(options, preset) {
+    const newOpts = { ...options }
+    let changed = false
+    if (preset === 'narrator') {
+      if (Object.prototype.hasOwnProperty.call(newOpts, 'tools')) { delete newOpts.tools; changed = true }
+      if (Object.prototype.hasOwnProperty.call(newOpts, 'toolHistory')) { delete newOpts.toolHistory; changed = true }
+    } else if (preset === 'secretary') {
+      if (Array.isArray(newOpts.tools)) {
+        const allowed = new Set(SECRETARY_TOOLS)
+        const kept = newOpts.tools.filter((tool) => tool && allowed.has(tool.name))
+        if (kept.length !== newOpts.tools.length) { newOpts.tools = kept; changed = true }
+      }
+      if (Object.prototype.hasOwnProperty.call(newOpts, 'toolHistory')) { delete newOpts.toolHistory; changed = true }
+    }
+    if (!changed) return null
+    if (Array.isArray(newOpts.messages)) {
+      const msgs = newOpts.messages
+      const filtered = msgs.filter((m) => !(m && m.role === 'developer' && m.source && m.source.kind === 'tool-registry'))
+      if (filtered.length !== msgs.length) newOpts.messages = filtered
+    }
+    return newOpts
+  }
+
   ctx.on('llm/stream', (options, next) => {
     if (!options || !options.sessionId || options.purpose) return next()
     const sid = options.sessionId
+    if (reentry.has(sid)) return next()
+    const childPreset = childRolePreset(sid)
+    if (childPreset) {
+      const filtered = filterChildRoleRequest(options, childPreset)
+      if (!filtered) return next()
+      reentry.add(sid)
+      try {
+        return ctx.llm.stream(filtered)
+      } finally {
+        reentry.delete(sid)
+      }
+    }
     const st = loadState(sid)
     if (!st || st.schemaVersion !== SCHEMA_VERSION || st.phase === 'idle') return next()
-    if (reentry.has(sid)) return next()
 
     const msgs = options.messages || []
     let finalMsgs = msgs
