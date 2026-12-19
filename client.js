@@ -379,7 +379,8 @@ window.__ModuleLoader__.load({
     const ROLE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
     async function fetchRoleSettings(sessionId) {
-      const res = await fetch(SETTINGS_API + '?sessionId=' + encodeURIComponent(sessionId), {
+      const url = sessionId ? SETTINGS_API + '?sessionId=' + encodeURIComponent(sessionId) : SETTINGS_API
+      const res = await fetch(url, {
         method: 'GET', credentials: 'same-origin', cache: 'no-store',
       })
       if (!res.ok) throw new Error('settings HTTP ' + res.status)
@@ -390,7 +391,7 @@ window.__ModuleLoader__.load({
       const res = await fetch(SETTINGS_API, {
         method: 'POST', credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId, roles }),
+        body: JSON.stringify(sessionId ? { sessionId, roles } : { roles }),
       })
       if (!res.ok) throw new Error('settings HTTP ' + res.status)
       return res.json()
@@ -657,9 +658,154 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function PluginRoleSettingsPanel(props) {
+      if (props && props.view && props.view !== 'page') return null
+      const [roles, setRoles] = React.useState(null)
+      const [efforts, setEfforts] = React.useState(ROLE_EFFORTS)
+      const [loading, setLoading] = React.useState(true)
+      const [saving, setSaving] = React.useState(false)
+      const [saved, setSaved] = React.useState(false)
+      const [error, setError] = React.useState('')
+
+      React.useEffect(() => {
+        let cancelled = false
+        setLoading(true)
+        fetchRoleSettings(null).then((data) => {
+          if (cancelled) return
+          if (data && data.ok) {
+            setRoles(data.roles || {})
+            setEfforts(Array.isArray(data.effortOptions) && data.effortOptions.length ? data.effortOptions : ROLE_EFFORTS)
+            setError('')
+          } else {
+            setError('Cannot load settings')
+          }
+        }).catch(() => {
+          if (!cancelled) setError('Cannot load settings')
+        }).finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+        return () => { cancelled = true }
+      }, [])
+
+      const updateRole = (role, patch) => {
+        setRoles((prev) => Object.assign({}, (prev || {}), {
+          [role]: Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (prev || {})[role] || {}, patch),
+        }))
+        setSaved(false)
+      }
+
+      const onSave = async () => {
+        if (!roles) return
+        setSaving(true)
+        setError('')
+        try {
+          const data = await saveRoleSettings(null, roles)
+          if (data && data.ok) {
+            setRoles(data.roles || roles)
+            setSaved(true)
+          } else {
+            setError('Save failed')
+          }
+        } catch {
+          setError('Save failed')
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      const border = 'var(--dsw-alias-border-l4, rgba(128,128,128,0.25))'
+      const muted = 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.85))'
+      const primary = 'var(--dsw-alias-label-primary, inherit)'
+      const fieldBg = 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.08))'
+
+      return h(
+        'div',
+        {
+          'data-harness-tetralogy-plugin-settings': '',
+          dir: 'ltr',
+          style: {
+            width: '100%', maxWidth: '560px', padding: '4px 0', color: primary,
+            fontFamily: "'IRANYekan','Segoe UI',Tahoma,sans-serif", textAlign: 'left',
+          },
+        },
+        h('div', { style: { fontSize: '13px', fontWeight: 700, marginBottom: '6px' } }, 'Role settings'),
+        h('div', { style: { fontSize: '10px', color: muted, marginBottom: '10px', lineHeight: 1.5 } },
+          'Plugin-wide defaults for new Harness Tetralogy sessions. Per-session overrides from a chat header take precedence. Engineer is fixed as the main role. Timeout 0 means no limit for Engineer and Shrink.'),
+        loading && !roles ? h('div', { style: { fontSize: '12px', color: muted, padding: '12px 0' } }, 'Loading...') : null,
+        error ? h('div', { style: { fontSize: '11px', color: '#d9534f', margin: '6px 0' } }, error) : null,
+        !loading && roles ? ROLE_ROWS.map((row) => {
+          const value = Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (roles[row.key] || {}))
+          const timeoutSeconds = Math.max(0, Math.round(Number(value.timeoutMs || 0) / 1000))
+          const disabled = saving
+          return h(
+            'div',
+            { key: row.key, style: { padding: '8px 0', borderTop: '0.5px solid ' + border } },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '5px' } },
+              h('span', { style: { fontSize: '12px', fontWeight: 600 } }, row.label),
+              h(
+                'label',
+                { style: { display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: muted, cursor: row.main ? 'default' : 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: row.main ? true : !!value.enabled,
+                  disabled: row.main || disabled,
+                  'data-harness-tetralogy-plugin-role-enabled': row.key,
+                  onChange: (event) => updateRole(row.key, { enabled: !!event.target.checked }),
+                  style: { margin: 0, width: '13px', height: '13px' },
+                }),
+                row.main ? 'Main role' : 'Enabled',
+              ),
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+              h('span', { style: { fontSize: '10px', color: muted, width: '48px' } }, 'Reasoning'),
+              h(
+                'select',
+                {
+                  value: value.reasoningEffort || 'medium',
+                  disabled,
+                  'data-harness-tetralogy-plugin-role-effort': row.key,
+                  onChange: (event) => updateRole(row.key, { reasoningEffort: event.target.value }),
+                  style: { flex: '1 1 auto', minWidth: 0, height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', fontFamily: 'inherit' },
+                },
+                efforts.map((effort) => h('option', { key: effort, value: effort }, effort)),
+              ),
+              h('span', { style: { fontSize: '10px', color: muted, width: '52px', textAlign: 'right' } }, 'Timeout'),
+              h('input', {
+                type: 'number', min: row.main || row.key === 'shrink' ? 0 : 5, step: 1,
+                value: timeoutSeconds,
+                disabled,
+                'data-harness-tetralogy-plugin-role-timeout': row.key,
+                onChange: (event) => {
+                  const sec = Number(event.target.value)
+                  if (Number.isFinite(sec)) updateRole(row.key, { timeoutMs: Math.max(0, Math.round(sec * 1000)) })
+                },
+                style: { width: '54px', height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', padding: '0 4px', boxSizing: 'border-box', fontFamily: 'inherit' },
+              }),
+              h('span', { style: { fontSize: '10px', color: muted } }, 's'),
+            ),
+          )
+        }) : null,
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', marginTop: '10px', paddingTop: '10px', borderTop: '0.5px solid ' + border } },
+          saved ? h('span', { style: { fontSize: '10px', color: '#2e8b57', marginRight: 'auto' } }, 'Saved') : null,
+          h('button', {
+            type: 'button', onClick: onSave, disabled: saving || loading || !roles,
+            'data-harness-tetralogy-plugin-role-save': '',
+            style: { height: '26px', padding: '0 10px', borderRadius: '6px', border: '0.5px solid ' + border, background: 'transparent', color: primary, font: 'inherit', fontSize: '11px', fontWeight: 600, cursor: saving ? 'default' : 'pointer', opacity: saving || loading || !roles ? 0.5 : 1 },
+          }, saving ? 'Saving...' : 'Save'),
+        ),
+      )
+    }
+
     const SafeNarratorPanel = safe(NarratorPanel)
     const SafeNarratorToggle = safe(NarratorToggle)
     const SafeRoleSettingsButton = safe(RoleSettingsButton)
+    const SafePluginRoleSettingsPanel = safe(PluginRoleSettingsPanel)
     const SafeNarratorTabTitle = safe(NarratorTabTitle)
 
     function apply(ctx) {
@@ -759,6 +905,14 @@ window.__ModuleLoader__.load({
           }),
         }, SafeRoleSettingsButton)),
         'harness-tetralogy: role settings header',
+      )
+
+      ctx.effect(
+        () => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: 'harness-tetralogy',
+        }, SafePluginRoleSettingsPanel)),
+        'harness-tetralogy: plugin page settings',
       )
     }
 

@@ -1,6 +1,6 @@
 {
   "name": "harness-tetralogy",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Harness Tetralogy — engineer, Clinical Shrink, Snitch narrator, and trusted-memory secretary orchestration for DeepSeek Harness.",
   "type": "module",
   "main": "./index.mjs",
@@ -21,7 +21,7 @@
     "dsh": ">=0.3.0-rc.3 <0.4.0-0"
   },
   "scripts": {
-    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs && node tests/regression-tetralogy.mjs && node tests/regression-role-requests.mjs"
+    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs && node tests/regression-tetralogy.mjs && node tests/regression-role-requests.mjs && node tests/regression-plugin-settings.mjs"
   },
   "dsh": {
     "bundle": {

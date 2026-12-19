@@ -293,7 +293,7 @@ export function apply(ctx, config = {}) {
     return value
   }
 
-  function defaultRoleSettings() {
+  function configuredRoleSettings() {
     return {
       engineer: { enabled: true, reasoningEffort: configuredEffort('engineer'), timeoutMs: Number(config?.engineerTimeoutMs ?? 0) },
       narrator: { enabled: true, reasoningEffort: configuredEffort('narrator'), timeoutMs: narratorTimeoutMs },
@@ -329,6 +329,33 @@ export function apply(ctx, config = {}) {
       result[role] = { enabled, reasoningEffort: effort, timeoutMs }
     }
     return result
+  }
+
+  const ROLE_DEFAULTS_FILE = path.join(STATE_DIR, 'role-defaults.json')
+  let roleDefaultsLoaded = false
+  let roleDefaultsCache = null
+  function loadStoredRoleDefaults() {
+    if (!roleDefaultsLoaded) {
+      roleDefaultsLoaded = true
+      try {
+        const raw = JSON.parse(fs.readFileSync(ROLE_DEFAULTS_FILE, 'utf8'))
+        roleDefaultsCache = raw && typeof raw === 'object' ? raw : null
+      } catch {
+        roleDefaultsCache = null
+      }
+    }
+    return roleDefaultsCache
+  }
+  function saveStoredRoleDefaults(roles) {
+    ensureDir()
+    const tmp = ROLE_DEFAULTS_FILE + '.tmp-' + process.pid + '-' + Date.now()
+    fs.writeFileSync(tmp, JSON.stringify(roles, null, 2))
+    fs.renameSync(tmp, ROLE_DEFAULTS_FILE)
+    roleDefaultsCache = roles
+    roleDefaultsLoaded = true
+  }
+  function defaultRoleSettings() {
+    return normalizeRoleSettings(loadStoredRoleDefaults(), configuredRoleSettings())
   }
 
   function effectiveRoleSettings(st) {
@@ -532,6 +559,15 @@ export function apply(ctx, config = {}) {
   function settingsSnapshot(request) {
     let sid = ''
     try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
+    if (!sid) {
+      return {
+        ok: true,
+        scope: 'global',
+        roles: defaultRoleSettings(),
+        effortOptions: EFFORT_OPTIONS,
+        updatedAt: Date.now(),
+      }
+    }
     if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return { ok: false, error: 'invalid sessionId' }
     const agent = ctx.agents.get(sid)
     const st = loadState(sid)
@@ -565,6 +601,20 @@ export function apply(ctx, config = {}) {
           let body = null
           try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
           const sid = String(body && body.sessionId || '')
+          if (!sid) {
+            if (!body || typeof body.roles !== 'object' || body.roles === null) {
+              return Response.json({ ok: false, error: 'roles required' }, { status: 400, headers })
+            }
+            const next = normalizeRoleSettings(body.roles, configuredRoleSettings())
+            saveStoredRoleDefaults(next)
+            return Response.json({
+              ok: true,
+              scope: 'global',
+              roles: defaultRoleSettings(),
+              effortOptions: EFFORT_OPTIONS,
+              updatedAt: Date.now(),
+            }, { headers })
+          }
           if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return Response.json({ ok: false, error: 'invalid sessionId' }, { status: 400, headers })
           const agent = ctx.agents.get(sid)
           const cur = loadState(sid)

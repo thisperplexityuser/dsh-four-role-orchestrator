@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.5.0', 'package version is not 0.5.0')
+assert(pkg.version === '0.6.0', 'package version is not 0.6.0')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {
@@ -30,6 +30,8 @@ assert(saveChunk.includes("background: 'transparent'"), 'save button background 
 assert(saveChunk.includes('color: primary'), 'save button does not use the primary text color')
 assert(!saveChunk.includes('var(--dsw-alias-brand-primary') && !saveChunk.includes("color: '#fff'"), 'save button still uses the broken brand/white style')
 assert(!/ROLE_ROWS[\s\S]{0,400}verifier/.test(client), 'verifier row still exists in role settings')
+assert(client.includes('plugins.bundle.config') && client.includes("key: 'harness-tetralogy'"), 'plugin page settings slot is missing')
+assert(client.includes('function PluginRoleSettingsPanel'), 'plugin page settings component is missing')
 
 const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ht-test-'))
 process.env.FOUR_ROLE_STATE_DIR = stateRoot
