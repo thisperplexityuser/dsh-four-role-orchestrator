@@ -11,6 +11,23 @@
 - مدل/کلید API از قبل در همان نصب DSH تنظیم شده باشد
 - Node.js و pnpm مطابق نیاز خود DSH
 
+
+## نصب مستقیم از گیت‌هاب
+
+داخل DeepSeek Harness از بخش Plugins گزینهٔ Add plugin را باز کن و این نشانی را بده:
+
+https://github.com/thisperplexityuser/dsh-four-role-orchestrator
+
+فرم کوتاه آن هم پذیرفته می‌شود:
+
+github:thisperplexityuser/dsh-four-role-orchestrator
+
+برای کار کامل، پلاگین حافظه را هم جداگانه از این نشانی نصب کن:
+
+https://github.com/thisperplexityuser/dsh-plastic-memory-four-role
+
+بعد از نصب، یک سشن جدید از حالت پیش‌فرض چهارنقشی بساز. برای پیام مستقیم به منشی هم می‌توانی در چت جدید حالت «منشی» را انتخاب کنی.
+
 ## نصب
 
 فایل یا پوشهٔ بسته را روی همان ماشینی که DSH را اجرا می‌کند قرار بده و پروفایل واقعی خودت را بده. برای نسخهٔ وب معمولاً `web` است:
