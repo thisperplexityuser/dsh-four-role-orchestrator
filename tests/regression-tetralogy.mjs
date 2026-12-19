@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.7.0', 'package version is not 0.7.0')
+assert(pkg.version === '0.7.1', 'package version is not 0.7.1')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {
@@ -32,6 +32,18 @@ assert(!saveChunk.includes('var(--dsw-alias-brand-primary') && !saveChunk.includ
 assert(!/ROLE_ROWS[\s\S]{0,400}verifier/.test(client), 'verifier row still exists in role settings')
 assert(client.includes('plugins.bundle.config') && client.includes("key: 'harness-tetralogy'"), 'plugin page settings slot is missing')
 assert(client.includes('function PluginRoleSettingsPanel'), 'plugin page settings component is missing')
+
+const engineerPrompt = read('prompts/engineer.txt')
+assert(engineerPrompt.includes('اگر ابزار مرورگر در دسترس نبود'), 'engineer prompt lacks the no-browser fallback')
+assert(engineerPrompt.includes('هیچ ابزاری را که در فهرست ابزارهایت نیست صدا نزن'), 'engineer prompt lacks the missing-tool rule')
+assert(!engineerPrompt.includes('برای خواندن صفحه فقط از browser_extract_text'), 'engineer prompt still forces browser_extract_text')
+const patchYml = read('cordis.patch.yml')
+assert((patchYml.match(/webFetchMaxChars: 20000/g) || []).length === 1, 'bundle webFetchMaxChars is not 20000')
+assert((patchYml.match(/fetchMaxOutputChars: 20000/g) || []).length === 1, 'tool-web fetchMaxOutputChars is not 20000')
+assert(!patchYml.includes('اگر web_search یا web_fetch در دسترس بود، اول آن‌ها را امتحان کن'), 'old browser-first prompt text still exists')
+const indexText = read('index.mjs')
+assert(indexText.includes('webFetchMaxChars ?? 20000'), 'default webFetchMaxChars is not 20000')
+assert(!indexText.includes('Use browser_extract_text with a CSS selector and max_chars'), 'research guard still directs every reader to browser_extract_text')
 
 const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ht-test-'))
 process.env.FOUR_ROLE_STATE_DIR = stateRoot

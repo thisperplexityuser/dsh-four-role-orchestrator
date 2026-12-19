@@ -448,7 +448,7 @@ export function apply(ctx, config = {}) {
     browser_console: Number(config?.browserConsoleMaxChars ?? 3000),
     browser_network: Number(config?.browserNetworkMaxChars ?? 3000),
     browser_evaluate: Number(config?.browserEvaluateMaxChars ?? 3000),
-    web_fetch: Number(config?.webFetchMaxChars ?? 5000),
+    web_fetch: Number(config?.webFetchMaxChars ?? 20000),
     web_search: Number(config?.webSearchMaxChars ?? 3000),
   }
   const pendingCall = new Map()
@@ -717,7 +717,7 @@ export function apply(ctx, config = {}) {
     }
     blocks.push({
       type: 'text',
-      text: `\n[Four-role research guard: output truncated from ${textLen} to ${cap} chars. Use browser_extract_text with a CSS selector and max_chars <= ${cap}; use browser_snapshot only for clicks or forms.]`,
+      text: `\n[Four-role research guard: output truncated from ${textLen} to ${cap} chars. Read a more specific URL or section, or use a tool that accepts a selector; do not re-read the full page.]`,
     })
     return blocks
   }
@@ -1418,7 +1418,29 @@ ${packet}
   const tickTimer = setInterval(() => {
     try { tick() } catch (error) { logWarn('tick: ' + String(error)) }
   }, 4000)
-  try { ctx.effect?.(() => () => clearInterval(tickTimer)) } catch {}
+  try {
+    ctx.effect?.(() => () => {
+      try { clearInterval(tickTimer) } catch {}
+      for (const rec of phaseByAgent.values()) {
+        try { rec.promptDispose?.() } catch {}
+        try { rec.restrictDispose?.() } catch {}
+        try { rec.guardDispose?.() } catch {}
+      }
+      phaseByAgent.clear()
+      for (const dispose of memoryWriterDisposers.values()) { try { dispose?.() } catch {} }
+      memoryWriterDisposers.clear()
+      for (const dispose of roleToolDisposers.values()) { try { dispose?.() } catch {} }
+      roleToolDisposers.clear()
+      for (const rec of narratorActive.values()) {
+        try { rec.ac?.abort?.() } catch {}
+        try { rec.activation?.dispose?.() } catch {}
+      }
+      narratorActive.clear()
+      for (const timer of roleTimers.values()) { try { clearTimeout(timer) } catch {} }
+      roleTimers.clear()
+      reentry.clear()
+    })
+  } catch (error) { logWarn('cleanup effect failed: ' + String(error)) }
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const agent = payload && payload.agent
