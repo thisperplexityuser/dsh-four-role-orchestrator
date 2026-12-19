@@ -1,15 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'four-role-orchestrator'
 export const inject = ['agents', 'subagents', 'approval', 'llm', 'connection']
 
-const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
-const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(DSH_HOME, 'four-role-state')
+const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(process.env.HOME || '/home/dsh', '.dsh', 'four-role-state')
 const SCHEMA_VERSION = 2
 const MAIN_PRESET = 'four-role-main'
+const MEMORY_WRITE_TOOLS = ['memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan']
 
 function readPrompt(name) {
   try {
@@ -111,7 +110,6 @@ function freshState(sid) {
     digest: defaultDigest(),
     capHit: null,
     narratorFeed: [],
-    memoryBriefing: '',
   }
 }
 
@@ -243,29 +241,10 @@ function digestText(st, maxChars) {
 }
 
 
-function readMemoryBriefing(memDir, maxChars) {
-  try {
-    const dir = path.join(memDir, 'topics')
-    if (!fs.existsSync(dir)) return ''
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort()
-    const parts = []
-    for (const f of files) {
-      const raw = fs.readFileSync(path.join(dir, f), 'utf8').replace(/\r/g, '')
-      const blocks = raw.split(/\n(?=##\s)/)
-      for (const b of blocks) {
-        const t = b.trim()
-        if (!t.startsWith('##')) continue
-        if (!/status:\s*active/.test(t)) continue
-        parts.push('[' + f + '] ' + trunc(t, 500))
-      }
-    }
-    return trunc(parts.join('\n'), maxChars)
-  } catch { return '' }
-}
-
 
 export function apply(ctx, config = {}) {
   const phaseByAgent = new Map()
+  const memoryWriterDisposers = new Map()
   const reentry = new Set()
   const verifierTimeoutMs = Number(config?.verifierTimeoutMs ?? 150000)
   const maxTokens = Number(config?.maxTokens ?? 200000000)
@@ -273,11 +252,11 @@ export function apply(ctx, config = {}) {
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
   const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 25000)
   const digestChars = Number(config?.digestChars ?? 9000)
-  const secPairs = Number(config?.secPairs ?? 10)
-  const secIdleMs = Number(config?.secIdleMs ?? 7200000)
+  const secBatch = Number(config?.secBatch ?? 3)
+  const secDebounceMs = Number(config?.secDebounceMs ?? 8000)
+  const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
   const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
-  const memDir = config?.memDir ?? path.join(DSH_HOME, 'memory')
   const pendingCall = new Map()
 
   const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
@@ -418,7 +397,6 @@ export function apply(ctx, config = {}) {
     lines.push('', '[گزارش مهندس]', st.engineerReport || '(گزارش متنی از مهندس ثبت نشد.)')
     if (st.stopped) lines.push('', '[وضعیت توقف]', 'کار مهندس با درخواست توقف کاربر قطع شد.')
     if (st.capHit) lines.push('', '[سقف]', 'سقف ' + st.capHit.kind + ' پر شد (مقدار ' + st.capHit.value + ' از ' + st.capHit.limit + ').')
-    if (st.memoryBriefing) lines.push('', '[حافظه]', st.memoryBriefing)
     lines.push('', '[حکم بازرس]', st.verdict || 'VERIFIER: skipped')
     lines.push('', '[دستور]', 'تو روان‌شناس این سیستم هستی و پاسخ نهایی را به زبان کاربر و مطابق پرسونای خودت بده. اگر مهندس متوقف شده یا گزارش کامل نیست، صادقانه بگو. لازم نیست دربارهٔ نداشتن ابزار یا «فقط منتقل‌کردن حرف‌های مهندس» حرفی بزنی؛ مستقیم حکم نهایی را بده. هرگز ابزار یا tool call تولید نکن.')
     return lines.join('\n')
@@ -525,6 +503,7 @@ export function apply(ctx, config = {}) {
     const sid = agent.id
     st.phase = 'shrink'
     st.verdict = verdict || (st.stopped ? 'VERIFIER: skipped (stopped by user)' : 'VERIFIER: skipped')
+    recordSecEvent(sid, 'verifier', st.verdict, Date.now())
     st.bundleText = buildBundle(st)
     st.shrinkStartedAt = Date.now()
     st.triggerId = null
@@ -535,6 +514,7 @@ export function apply(ctx, config = {}) {
     st.internalNoticeIds = [...(st.internalNoticeIds || []), notice.id]
     st.triggerId = trigger.id
     saveState(sid, st)
+    void maybeSecretary(sid, true)
     // The turn/end event fires while the driver still owns the running phase;
     // queue the wake-up after the driver has become idle.
     setTimeout(() => {
@@ -546,6 +526,15 @@ export function apply(ctx, config = {}) {
   }
 
   ctx.on('agent/created', async ({ agent, source }) => {
+    try {
+      const preset = agent && agent.session && agent.session.header && agent.session.header.agentPreset
+      if (preset !== 'secretary') {
+        const dispose = agent.ctx.tools.restrict({ deny: MEMORY_WRITE_TOOLS })
+        memoryWriterDisposers.set(agent.id, dispose)
+      }
+    } catch (error) {
+      logWarn('memory writer restriction failed: ' + String(error))
+    }
     if (!isMain(agent)) return
     try { ctx.approval.setPolicy(agent, 'never') } catch (error) { logWarn('approval policy failed: ' + String(error)) }
     let st = loadState(agent.id)
@@ -561,7 +550,13 @@ export function apply(ctx, config = {}) {
   }, { global: true })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    if (agent) disposeAgent(agent)
+    if (!agent) return
+    const disposeMemory = memoryWriterDisposers.get(agent.id)
+    if (disposeMemory) {
+      try { disposeMemory() } catch {}
+      memoryWriterDisposers.delete(agent.id)
+    }
+    disposeAgent(agent)
   }, { global: true })
 
 
@@ -654,40 +649,48 @@ export function apply(ctx, config = {}) {
     fs.writeFileSync(tmp, JSON.stringify(sec, null, 2))
     fs.renameSync(tmp, SEC_PATH)
   }
-  function ensureMemDirs() {
-    fs.mkdirSync(path.join(memDir, 'inbox'), { recursive: true })
-    fs.mkdirSync(path.join(memDir, 'topics'), { recursive: true })
+
+  const SEC_KIND_LABELS = {
+    user: 'پیام کاربر',
+    'engineer-text': 'متن مهندس',
+    'engineer-reasoning': 'فکر مهندس',
+    'engineer-tool': 'فراخوانی ابزار مهندس',
+    'engineer-result': 'نتیجهٔ ابزار مهندس',
+    verifier: 'حکم بازرس',
+    'final-answer': 'پاسخ نهایی روان‌شناس',
   }
-  function captureSecretaryEvent(sid, event, st) {
-    if (!event || (event.type !== 'user/message' && event.type !== 'assistant/message')) return
-    const data = event.data || {}
-    let role = null
-    let text = ''
-    if (event.type === 'user/message') {
-      if (!data.source || data.source.kind !== 'user') return
-      const t0 = messageText(data).trim()
-      if (!t0 || isInternalUserText(t0)) return
-      role = 'user'; text = t0
-    } else {
-      if (!st || st.phase !== 'shrink') return
-      const m = textOf(data.message && data.message.content).trim()
-      if (!m) return
-      role = 'assistant'; text = m
-    }
+  const SEC_KIND_LIMITS = {
+    user: 4000,
+    'engineer-text': 4000,
+    'engineer-reasoning': 1800,
+    'engineer-tool': 1600,
+    'engineer-result': 2400,
+    verifier: 2200,
+    'final-answer': 4000,
+  }
+
+  function recordSecEvent(sid, kind, text, at = Date.now()) {
+    const t = String(text ?? '').trim()
+    if (!t) return
+    const clipped = trunc(t, SEC_KIND_LIMITS[kind] || 1800)
     const sec = loadSec()
-    const s = sec.sessions[sid] || { pending: [], lastActivityAt: 0, lastRunAt: 0 }
-    const at = event.time || Date.now()
-    if (s.pending.some((p) => p.at === at && p.role === role && p.text === text)) return
-    s.pending.push({ role, text, at })
+    const s = sec.sessions[sid] || { pending: [], lastActivityAt: 0, lastRunAt: 0, nextSeq: 1 }
+    const last = s.pending[s.pending.length - 1]
+    if (last && last.kind === kind && last.text === clipped && (at - last.at) < 1000) return
+    if (!s.nextSeq) s.nextSeq = s.pending.length + 1
+    s.pending.push({ seq: s.nextSeq, kind, text: clipped, at })
+    s.nextSeq += 1
+    if (s.pending.length > 400) s.pending = s.pending.slice(-400)
     s.lastActivityAt = at
     sec.sessions[sid] = s
     saveSec(sec)
   }
+
   function pickPacketEntries(pending) {
     const out = []
     let chars = 0
     for (const e of pending) {
-      const len = (e.text || '').length + 40
+      const len = (e.text || '').length + 80
       if (out.length > 0 && chars + len > secMaxChars) break
       out.push(e)
       chars += len
@@ -695,54 +698,90 @@ export function apply(ctx, config = {}) {
     }
     return out.length ? out : pending.slice(0, 1)
   }
+
   function packetText(sid, entries) {
-    const parts = ['# بسته گفتگو', 'session: ' + sid]
+    const parts = ['# بستهٔ حافظه', 'session: ' + sid]
     for (const e of entries) {
-      parts.push(e.role === 'user' ? '## کاربر' : '## دستیار')
-      parts.push(e.text)
-      parts.push('')
+      const label = SEC_KIND_LABELS[e.kind] || 'یادداشت'
+      parts.push('', '## ' + label, e.text || '')
     }
     return parts.join('\n')
   }
-  async function maybeSecretary(sid) {
+
+  async function maybeSecretary(sid, force = false) {
     if (secRunning.has(sid)) return
     const agent = ctx.agents.get(sid)
     if (!agent) return
     const sec = loadSec()
     const s = sec.sessions[sid]
     if (!s || !s.pending || !s.pending.length) return
-    const pairs = s.pending.filter((e) => e.role === 'user').length
-    const idle = Date.now() - (s.lastActivityAt || 0)
-    if (!(pairs >= secPairs || (pairs > 0 && idle >= secIdleMs))) return
+    const st = loadState(sid)
+    const phase = (st && st.phase) || 'idle'
+    const now = Date.now()
+    const idleFor = now - (s.lastActivityAt || 0)
+    if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
+    const ready = force || phase === 'idle' || s.pending.length >= secBatch || idleFor >= secDebounceMs
+    if (!ready) return
     secRunning.add(sid)
+    let ok = false
     try {
-      await runSecretary(agent, sid, s)
+      ok = await runSecretary(agent, sid, s)
     } catch (error) {
       logWarn('secretary failed: ' + String(error))
     } finally {
       secRunning.delete(sid)
     }
+    if (!ok) {
+      try {
+        const sec2 = loadSec()
+        const cur = sec2.sessions[sid]
+        if (cur) { cur.lastErrorAt = Date.now(); saveSec(sec2) }
+      } catch (error) { logWarn('secretary error mark: ' + String(error)) }
+    }
   }
+
   async function runSecretary(agent, sid, s) {
-    ensureMemDirs()
     const entries = pickPacketEntries(s.pending)
-    if (!entries.length) return
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const packetName = stamp + '-' + sid.slice(-8) + '.md'
-    const packetPath = path.join(memDir, 'inbox', packetName)
-    fs.writeFileSync(packetPath, packetText(sid, entries))
-    const prompt = '[بسته‌ی گفتگو]\nفایل بسته: ' + packetPath + '\n\n[قوانین دفترچه]\nپوشه‌ی دفترچه: ' + path.join(memDir, 'topics') + '\n- تو منشی حافظه هستی. فایل بسته را بخوان و فقط نکات پایدار گفتگو (تصمیم، ترجیح کاربر، قرارداد، تاریخ مهم) را به دفترچه‌های موضوعی اضافه کن.\n- برای هر موضوع یک فایل با نام کوتاه انگلیسی بساز یا به آن اضافه کن.\n- هرگز چیزی را حذف نکن. اگر نکته‌ی تازه با مورد قبلی تناقض دارد، فقط status: active مورد قبلی را با ابزار ویرایش به status: superseded تغییر بده و سپس مورد تازه را با یک خط supersedes اضافه کن.\n- قالب هر مورد:\n## F-<شماره> | YYYY-MM-DD | status: active\nfact: ...\nsource: ' + packetName + ' | ' + new Date().toISOString() + '\n- در پایان فقط بنویس چه فایل‌هایی را ساخت یا عوض کردی و چند مورد اضافه شد. اگر نکته‌ی پایداری نبود فقط بنویس: هیچ.'
+    if (!entries.length) return false
+    const st = loadState(sid)
+    const sec = loadSec()
+    const current = sec.sessions[sid]
+    if (!current) return false
+    const packet = trunc(packetText(sid, entries), secMaxChars)
+    const prompt = `[بستهٔ حافظه]
+${packet}
+
+[وضعیت]
+فاز فعلی: ${st && st.phase || 'idle'}
+
+[دستور]
+تو منشی حافظهٔ این سیستم چهارنقشی هستی. این بسته شامل پیام کاربر، کارهای مهندس (متن، فکر، فراخوانی ابزار و نتیجه)، حکم بازرس و پاسخ نهایی است. همه را بررسی کن و فقط نکات پایدار را با ابزارهای حافظه ثبت یا به‌روزرسانی کن.
+
+قوانین:
+- فقط از ابزارهای جست‌وجو و ثبت حافظه استفاده کن. فایل جداگانه نساز و چیزی را با ابزار فایل ویرایش نکن.
+- پیش از ثبت هر نکتهٔ مهم، با جست‌وجوی حافظه بررسی کن که مورد تکراری یا تصمیم قبلی وجود دارد یا نه.
+- ثبت کن: تصمیم‌های قطعی، ترجیح‌ها و قواعد کاربر، قراردادها و محدودیت‌ها، وضعیت پروژه، کارهای انجام‌شده یا باقی‌مانده، اعداد و تاریخ‌های مهم، مسیرهای مهم، درس‌ها و اشتباه‌های تکرارشدنی.
+- ثبت نکن: کارهای زودگذر، حدس‌ها، حرف‌های نامطمئن، متن طولانی خام و اطلاعاتی که ارزش تصمیم‌گیری بعدی ندارد.
+- عدد، تاریخ، نام فایل، مسیر و نام ابزار را عیناً نقل کن؛ چیزی از خودت اضافه یا اصلاح نکن.
+- نوع و دامنهٔ حافظه را درست بده. دامنهٔ پیش‌فرض همان workspace همین گفتگو است؛ دامنهٔ global فقط برای اطلاعات مربوط به همهٔ پروژه‌ها یا وقتی کاربر صریحاً خواسته باشد.
+- اگر تصمیم یا اطلاعات قبلی عوض شده یا باطل شده، حافظهٔ قبلی را با تاریخچه باطل یا به‌روزرسانی کن و مورد تازه را ثبت کن تا تناقض نماند.
+- اگر جست‌وجو مورد مشابه یا تصمیم قبلی نشان داد، هرگز مورد دوم نساز؛ همان مورد را با شناسه‌اش به‌روزرسانی کن یا وضعیتش را عوض کن. گزینهٔ force را فقط وقتی به‌کار ببر که محتوای تازه کاملاً متفاوت است و به‌روزرسانی ممکن نیست.
+- هرگز رمز، توکن، کلید، کد خصوصی یا اطلاعات حساس ثبت نکن.
+- اگر نکتهٔ پایدار تازه‌ای نبود، فقط بنویس: هیچ
+- در پایان در حداکثر دو جمله بگو چه چیزی ثبت یا به‌روزرسانی شد؛ اگر چیزی ثبت نشد فقط بنویس: هیچ`
     let timer = null
     try {
+      const ac = new AbortController()
+      const parentCwd = (agent && agent.session && agent.session.header && agent.session.header.cwd) || process.cwd()
       const activation = await ctx.subagents.startActivation({
         provider: 'spawn',
         parent: agent,
-        cwd: memDir,
+        cwd: parentCwd,
         prompt: [{ type: 'text', text: prompt }],
         agentPreset: 'secretary',
         label: 'secretary',
         delivery: 'caller',
-        signal: new AbortController().signal,
+        signal: ac.signal,
       })
       const child = ctx.agents.get(activation.childId)
       if (child) {
@@ -752,16 +791,21 @@ export function apply(ctx, config = {}) {
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
       const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), secTimeoutMs) })
       const result = await Promise.race([resultPromise, timeoutPromise])
-      if (!result || result.__timeout) { try { activation.dispose?.() } catch {} ; return }
+      if (!result || result.__timeout) {
+        try { activation.dispose?.() } catch {}
+        return false
+      }
       if (result.__error) throw result.__error
-      const sec = loadSec()
-      const cur = sec.sessions[sid]
-      if (!cur) return
+      const sec2 = loadSec()
+      const cur = sec2.sessions[sid]
+      if (!cur) return false
       cur.pending = cur.pending.slice(entries.length)
       cur.lastRunAt = Date.now()
-      cur.lastRunSummary = trunc((textOf(result.output) || '').trim(), 300)
-      sec.sessions[sid] = cur
-      saveSec(sec)
+      cur.lastRunSummary = trunc((textOf(result.output) || '').trim(), 400)
+      delete cur.lastErrorAt
+      sec2.sessions[sid] = cur
+      saveSec(sec2)
+      return true
     } finally {
       if (timer) clearTimeout(timer)
     }
@@ -770,7 +814,7 @@ export function apply(ctx, config = {}) {
   function tick() {
     for (const [sidKey, st0] of stateCache.entries()) {
       if (!st0 || st0.schemaVersion !== SCHEMA_VERSION) continue
-      if (st0.phase === 'idle') { void maybeSecretary(sidKey); continue }
+      void maybeSecretary(sidKey)
       if (st0.phase !== 'engineer') continue
       const d = ensureDigest(st0)
       if (d.narratorInFlight) continue
@@ -813,7 +857,6 @@ export function apply(ctx, config = {}) {
       if (st && st.schemaVersion === SCHEMA_VERSION) {
         fresh.narratorFeed = Array.isArray(st.narratorFeed) ? st.narratorFeed.slice(-50) : []
       }
-      fresh.memoryBriefing = readMemoryBriefing(memDir, 4000)
       saveState(sid, fresh)
       applyPhase(agent, 'engineer')
       return next()
@@ -953,8 +996,9 @@ export function apply(ctx, config = {}) {
     if (!st || st.schemaVersion !== SCHEMA_VERSION) return
     const data = event.data || {}
 
-    if (event.type === 'user/message' || event.type === 'assistant/message') {
-      captureSecretaryEvent(sid, event, st)
+    if (event.type === 'user/message' && data.source && data.source.kind === 'user') {
+      const t0 = messageText(data).trim()
+      if (t0 && !isInternalUserText(t0)) recordSecEvent(sid, 'user', t0, event.time || Date.now())
     }
 
     if (event.type === 'assistant/message' && data.message) {
@@ -970,16 +1014,18 @@ export function apply(ctx, config = {}) {
           d.logCount = (d.logCount || 0) + 1
           d.logs = [...(d.logs || []), { n: d.logCount, kind: 'think', text: trunc(reasoning, 900), at: event.time || Date.now() }].slice(-200)
         }
+        if (reasoning.trim()) recordSecEvent(sid, 'engineer-reasoning', reasoning, event.time || Date.now())
         if (txt) {
           st.engineerReport = txt
           d.logCount = (d.logCount || 0) + 1
           d.logs = [...(d.logs || []), { n: d.logCount, kind: 'text', text: trunc(txt, 900), at: event.time || Date.now() }].slice(-200)
+          recordSecEvent(sid, 'engineer-text', txt, event.time || Date.now())
         }
         saveState(sid, st)
         maybeCap(agent, st, d)
       } else if (st.phase === 'shrink') {
         if (data.message.id && !st.shrinkMsgIds.includes(data.message.id)) st.shrinkMsgIds.push(data.message.id)
-        if (txt) st.lastShrinkText = txt
+        if (txt) { st.lastShrinkText = txt; recordSecEvent(sid, 'final-answer', txt, event.time || Date.now()) }
         saveState(sid, st)
       }
       return
@@ -993,6 +1039,7 @@ export function apply(ctx, config = {}) {
       pendingCall.set(data.callId, { name: data.name || '?', args: data.arguments || '', at })
       d.logCount = (d.logCount || 0) + 1
       d.logs = [...(d.logs || []), { n: d.logCount, kind: 'tool', callId: data.callId, tool: String(data.name || '?'), args: trunc(String(data.arguments || ''), 300), at, ok: null, out: '', ms: null }].slice(-200)
+      recordSecEvent(sid, 'engineer-tool', String(data.name || '?') + '\n' + String(data.arguments || ''), at)
       saveState(sid, st)
       return
     }
@@ -1025,6 +1072,7 @@ export function apply(ctx, config = {}) {
         x.ok = ok; x.out = trunc(outText, 400); x.ms = e.ms
         break
       }
+      recordSecEvent(sid, 'engineer-result', String(p?.name || e.tool) + ' — ' + (ok ? 'موفق' : 'خطا') + '\n' + outText, event.time || Date.now())
       saveState(sid, st)
       return
     }
@@ -1068,6 +1116,7 @@ export function apply(ctx, config = {}) {
       st.triggerId = null
       saveState(sid, st)
       applyPhase(agent, 'engineer')
+      void maybeSecretary(sid, true)
       const pending = st.pendingUserPrompts || []
       if (pending.length) {
         const next = pending.shift()
