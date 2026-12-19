@@ -8,9 +8,12 @@
         maxTokens: 200000000
         maxSteps: 60
         narratorLogBatch: 3
-        narratorTimeoutMs: 25000
+        narratorTimeoutMs: 120000
         verifierTimeoutMs: 150000
-        secIntervalMs: 600000
+        secVeryHotIntervalMs: 600000
+        secHotIntervalMs: 900000
+        secNormalIntervalMs: 1800000
+        secSlowIntervalMs: 3600000
         secRetryMs: 30000
         secTimeoutMs: 180000
         secMaxChars: 12000

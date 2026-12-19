@@ -250,9 +250,15 @@ export function apply(ctx, config = {}) {
   const maxTokens = Number(config?.maxTokens ?? 200000000)
   const maxSteps = Number(config?.maxSteps ?? 60)
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
-  const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 25000)
+  const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 120000)
   const digestChars = Number(config?.digestChars ?? 9000)
-  const secIntervalMs = Number(config?.secIntervalMs ?? 600000)
+  const secVeryHotIntervalMs = Number(config?.secVeryHotIntervalMs ?? 600000)
+  const secHotIntervalMs = Number(config?.secHotIntervalMs ?? 900000)
+  const secNormalIntervalMs = Number(config?.secNormalIntervalMs ?? 1800000)
+  const secSlowIntervalMs = Number(config?.secSlowIntervalMs ?? 3600000)
+  const secVeryHotRatePerMin = Number(config?.secVeryHotRatePerMin ?? 4)
+  const secHotRatePerMin = Number(config?.secHotRatePerMin ?? 1.5)
+  const secNormalRatePerMin = Number(config?.secNormalRatePerMin ?? 0.4)
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
   const secMaxChars = Number(config?.secMaxChars ?? 12000)
   const secTimeoutMs = Number(config?.secTimeoutMs ?? 180000)
@@ -604,6 +610,7 @@ export function apply(ctx, config = {}) {
       const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMs) })
       const result = await Promise.race([resultPromise, timeoutPromise])
       if (!result || result.__timeout) {
+        logWarn('narrator timeout after ' + narratorTimeoutMs + 'ms')
         try { activation.dispose?.() } catch {}
         d.lastNarratorAt = Date.now()
         d.lastNarratorLogCount = triggeredLogCount
@@ -681,6 +688,8 @@ export function apply(ctx, config = {}) {
     s.pending.push({ seq: s.nextSeq, kind, text: clipped, at })
     s.nextSeq += 1
     if (s.pending.length > 400) s.pending = s.pending.slice(-400)
+    const recentSince = at - 180000
+    s.activityRate = s.pending.reduce((n, e) => n + ((e.at || 0) >= recentSince ? 1 : 0), 0) / 3
     s.lastActivityAt = at
     sec.sessions[sid] = s
     saveSec(sec)
@@ -716,10 +725,18 @@ export function apply(ctx, config = {}) {
     const s = sec.sessions[sid]
     if (!s || !s.pending || !s.pending.length) return
     const now = Date.now()
+    const st = loadState(sid)
+    const phaseActive = !!(st && st.phase && st.phase !== 'idle')
     const oldestPendingAt = Number(s.pending[0] && s.pending[0].at) || now
     if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
-    // Time-based only: one wake per secIntervalMs since the oldest unsent item.
-    const ready = (now - oldestPendingAt) >= secIntervalMs
+    // Dynamic cadence: hot/important sessions wake sooner, quiet ones later.
+    const pendingCount = s.pending.length
+    const rate = Number(s.activityRate) || 0
+    let intervalMs = secSlowIntervalMs
+    if (pendingCount >= 28 || (phaseActive && rate >= secVeryHotRatePerMin)) intervalMs = secVeryHotIntervalMs
+    else if (pendingCount >= 12 || (phaseActive && rate >= secHotRatePerMin)) intervalMs = secHotIntervalMs
+    else if (phaseActive || pendingCount >= 4 || rate >= secNormalRatePerMin) intervalMs = secNormalIntervalMs
+    const ready = (now - oldestPendingAt) >= intervalMs
     if (!ready) return
     secRunning.add(sid)
     let ok = false
@@ -800,6 +817,8 @@ ${packet}
       if (!cur) return false
       cur.pending = cur.pending.slice(entries.length)
       cur.lastRunAt = Date.now()
+      const nowAfter = Date.now()
+      cur.activityRate = cur.pending.reduce((n, e) => n + ((nowAfter - (e.at || 0)) <= 180000 ? 1 : 0), 0) / 3
       cur.lastRunSummary = trunc((textOf(result.output) || '').trim(), 400)
       delete cur.lastErrorAt
       sec2.sessions[sid] = cur

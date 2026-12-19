@@ -1,6 +1,6 @@
 {
   "name": "dsh-four-role-orchestrator",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Four-role agent orchestration with Snitch narrator panel and event-driven trusted memory secretary for DeepSeek Harness.",
   "type": "module",
   "main": "./index.mjs",
