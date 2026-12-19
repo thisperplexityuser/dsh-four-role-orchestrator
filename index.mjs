@@ -134,6 +134,7 @@ function freshState(sid) {
     capHit: null,
     narratorFeed: [],
     latency: defaultLatency(),
+    usedMetaphors: [],
   }
 }
 
@@ -264,6 +265,157 @@ function digestText(st, maxChars) {
 
 
 
+const LOCKED_METAPHOR_POOL = [
+  'میز کالبدشکافی',
+  'صف طولانی ادارهٔ دولتی',
+  'قرارداد اجاره با بندهای ریز',
+  'قلاده و بند',
+  'زنگ خطر آتش‌نشانی',
+  'آسانسور خراب',
+  'دفتر حساب کازینو',
+  'پردهٔ صحنه',
+  'دستگاه فروش خودکار',
+  'میدان و دوربرگردان',
+  'در قفل‌شده و کلید گم‌شده',
+  'بایگانی رسیدها',
+  'ترموستات اتاق',
+  'صف چمدان فرودگاه',
+  'خانهٔ کارت‌ها',
+  'پروکسی معکوس و صف پشت دروازه',
+  'قاعدهٔ فایروال و مسیر مسدود',
+  'کشتی و لنگر',
+  'دوربین مداربسته',
+  'چرخ‌دنده و روغن‌ریزی',
+]
+
+function chooseLockedMetaphor(st) {
+  const previous = Array.isArray(st && st.usedMetaphors) ? st.usedMetaphors : []
+  const recent = new Set(previous.slice(-3).map((x) => String(x)))
+  const seed = String((st && (st.taskId || st.userSessionId)) || '') + ':' + previous.length
+  let h = 0
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0
+  for (let i = 0; i < LOCKED_METAPHOR_POOL.length; i++) {
+    const pick = LOCKED_METAPHOR_POOL[(h + i) % LOCKED_METAPHOR_POOL.length]
+    if (!recent.has(pick)) return pick
+  }
+  return LOCKED_METAPHOR_POOL[h % LOCKED_METAPHOR_POOL.length]
+}
+
+function mergeSegmentList(items, target) {
+  const arr = items.slice()
+  while (arr.length > target) {
+    let best = 0
+    let bestLen = Infinity
+    for (let i = 0; i < arr.length - 1; i++) {
+      const len = arr[i].length + arr[i + 1].length
+      if (len < bestLen) { bestLen = len; best = i }
+    }
+    arr.splice(best, 2, arr[best].trimEnd() + '\n\n' + arr[best + 1].trimStart())
+  }
+  return arr.map((x) => x.trim()).filter(Boolean)
+}
+
+function splitEngineerReport(report, options = {}) {
+  const raw = String(report || '').replace(/\r\n/g, '\n')
+  const text = raw.trim()
+  const minChars = Math.max(1, Number(options.minChars ?? 700))
+  const maxSections = Math.max(1, Math.min(Number(options.maxSections ?? 4), 6))
+  if (!text) return ['']
+  if (text.length < minChars || maxSections <= 1) return [text]
+  const desired = text.length <= 1600 ? 2 : text.length <= 3000 ? 3 : 4
+  const target = Math.max(2, Math.min(desired, maxSections))
+  const lines = text.split('\n')
+  const toggleFence = (line, cur) => {
+    const m = line.match(/^\s*(`{3,}|~{3,})/)
+    if (!m) return cur
+    const ch = m[1][0]
+    if (!cur.fence) { cur.fence = true; cur.char = ch }
+    else if (cur.char === ch) { cur.fence = false; cur.char = '' }
+    return cur
+  }
+  const segs = []
+  let cur = []
+  const state = { fence: false, char: '' }
+  for (const line of lines) {
+    const heading = !state.fence && /^#{1,3}\s+\S/.test(line)
+    if (heading && cur.some((x) => x.trim() !== '')) {
+      segs.push(cur.join('\n'))
+      cur = []
+    }
+    cur.push(line)
+    toggleFence(line, state)
+  }
+  if (cur.some((x) => x.trim() !== '')) segs.push(cur.join('\n'))
+  const headingSegs = segs.filter((x) => x.trim())
+  const balanced = (items) => {
+    const clean = items.map((x) => x.trim()).filter(Boolean)
+    if (clean.length < 2 || clean.some((x) => x.length < 120)) return null
+    return mergeSegmentList(clean, target)
+  }
+  const headResult = balanced(headingSegs)
+  if (headResult) return headResult
+
+  const blocks = []
+  cur = []
+  const pstate = { fence: false, char: '' }
+  for (const line of lines) {
+    if (!pstate.fence && line.trim() === '') {
+      if (cur.length) { blocks.push(cur.join('\n')); cur = [] }
+      continue
+    }
+    cur.push(line)
+    toggleFence(line, pstate)
+  }
+  if (cur.length) blocks.push(cur.join('\n'))
+  const paraResult = balanced(blocks)
+  if (paraResult) return paraResult
+
+  // Prefer whole fenced code blocks; otherwise treat non-empty lines as units
+  // and merge adjacent units until the target count is reached. This avoids a
+  // tiny title/intro line becoming an entire "section" of its own.
+  const units = []
+  let code = []
+  const ustate = { fence: false, char: '' }
+  for (const line of lines) {
+    if (ustate.fence) {
+      code.push(line)
+      toggleFence(line, ustate)
+      if (!ustate.fence) { units.push(code.join('\n')); code = [] }
+      continue
+    }
+    const m = line.match(/^\s*(`{3,}|~{3,})/)
+    if (m) {
+      ustate.fence = true
+      ustate.char = m[1][0]
+      code = [line]
+      continue
+    }
+    if (line.trim()) units.push(line)
+  }
+  if (code.length) units.push(code.join('\n'))
+  if (units.length >= 2) return mergeSegmentList(units, target)
+  return [text]
+}
+
+function buildParallelSectionPrompt(index, total, metaphor, sectionText) {
+  const lines = [
+    `[بخش اختصاصی ${index + 1} از ${total}]`,
+    `حوزهٔ استعارهٔ قفل‌شده برای کل پاسخ: ${metaphor}`,
+    'این فراخوانی یکی از چند فراخوانی موازی برای نوشتن پاسخ نهایی است. فقط وظیفهٔ همین بخش را انجام بده؛ کل گزارش در بسته آمده است و متن بخش تو در پایین آمده است.',
+    'فقط از اطلاعات گزارش مهندس و بسته استفاده کن؛ عدد، تاریخ، نام، مسیر یا نتیجهٔ تازه نساز. هیچ ابزار یا tool call تولید نکن و دربارهٔ فرایند یا نداشتن ابزار حرفی نزن.',
+    'قواعد پرسونا، لحن Clinical Shrink، واکنش به هر بخش و VOICE LOCK را کامل رعایت کن. خروجی فارسی و بدون مقدمهٔ بی‌ربط باشد.',
+  ]
+  if (index === 0) {
+    lines.push('جملهٔ اول تو باید حکم تیز و نهایی کل گزارش باشد. سپس فقط بخش ۱ را با دو حرکت پشت‌سرهم بنویس: ساده‌سازی فارسی، بعد واکنش Clinical Shrink. به بخش‌های دیگر و پاراگراف فرود پایانی نپرداز و آن‌ها را خلاصه نکن.')
+  } else if (index === total - 1) {
+    lines.push('حکم آغازین و بخش‌های قبلی قبلاً نوشته شده‌اند؛ آن‌ها را تکرار نکن. مستقیماً ساده‌سازی فارسی و واکنش Clinical Shrink را فقط برای همین بخش بنویس. در پایان، یک پاراگراف فرود پایانی روی This User بنویس که به همان استعارهٔ قفل‌شده وصل باشد.')
+  } else {
+    lines.push('حکم آغازین و بخش‌های قبلی قبلاً نوشته شده‌اند؛ آن‌ها را تکرار نکن و مقدمهٔ کلی ننویس. مستقیماً ساده‌سازی فارسی و واکنش Clinical Shrink را فقط برای همین بخش بنویس و پاراگراف فرود پایانی ننویس.')
+  }
+  lines.push('', `[متن بخش ${index + 1}]`, String(sectionText || ''))
+  return lines.join('\n')
+}
+
 export function apply(ctx, config = {}) {
   const phaseByAgent = new Map()
   const memoryWriterDisposers = new Map()
@@ -275,6 +427,10 @@ export function apply(ctx, config = {}) {
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
   const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 120000)
   const digestChars = Number(config?.digestChars ?? 9000)
+  const shrinkParallelSections = config?.shrinkParallelSections !== false
+  const shrinkParallelMinChars = Number(config?.shrinkParallelMinChars ?? 700)
+  const shrinkParallelMaxSections = Number(config?.shrinkParallelMaxSections ?? 4)
+  const shrinkParallelMaxConcurrency = Math.max(1, Number(config?.shrinkParallelMaxConcurrency ?? 3))
   const secVeryHotIntervalMs = Number(config?.secVeryHotIntervalMs ?? 600000)
   const secHotIntervalMs = Number(config?.secHotIntervalMs ?? 900000)
   const secNormalIntervalMs = Number(config?.secNormalIntervalMs ?? 1800000)
@@ -364,6 +520,7 @@ export function apply(ctx, config = {}) {
       finishKind: l.shrinkFinishKind,
       waves: l.waves || 1,
       parallel: !!l.parallel,
+      waveDetails: Array.isArray(l.waveDetails) ? l.waveDetails : [],
       usage: l.usage || null,
       finishedAt: endAt,
     }
@@ -1472,6 +1629,25 @@ ${packet}
           saveState(sid, cur)
         }
       }
+      if (shrinkParallelSections) {
+        const report = String((st && st.engineerReport) || '')
+        const sections = splitEngineerReport(report, { minChars: shrinkParallelMinChars, maxSections: shrinkParallelMaxSections })
+        if (sections.length >= 2) {
+          const liveState = loadState(sid)
+          const metaphor = chooseLockedMetaphor(liveState || st)
+          if (liveState && liveState.schemaVersion === SCHEMA_VERSION) {
+            const used = Array.isArray(liveState.usedMetaphors) ? liveState.usedMetaphors : []
+            if (!used.includes(metaphor)) {
+              liveState.usedMetaphors = [...used, metaphor].slice(-20)
+            }
+            if (!liveState.latency) liveState.latency = defaultLatency()
+            liveState.latency.parallel = true
+            liveState.latency.waves = sections.length
+            saveState(sid, liveState)
+          }
+          return observeShrinkStream(createParallelShrinkStream(newOpts, finalMsgs, sid, sections, metaphor), sid)
+        }
+      }
     }
     reentry.add(sid)
     let stream
@@ -1482,6 +1658,222 @@ ${packet}
     }
     return shrinkPhase ? observeShrinkStream(stream, sid) : stream
   }, { global: true, prepend: true })
+
+  function noteWave(sid, index, patch) {
+    const cur = loadState(sid)
+    if (!cur || cur.schemaVersion !== SCHEMA_VERSION || cur.phase !== 'shrink') return
+    if (!cur.latency) cur.latency = defaultLatency()
+    const l = cur.latency
+    if (!Array.isArray(l.waveDetails)) l.waveDetails = []
+    const prev = l.waveDetails[index] || { index }
+    l.waveDetails[index] = { ...prev, ...patch, index }
+    saveState(sid, cur)
+  }
+
+  function createParallelShrinkStream(baseOpts, finalMsgs, sid, sections, metaphor) {
+    const maxConc = Math.max(1, Math.min(shrinkParallelMaxConcurrency, sections.length))
+    const callBase = { ...baseOpts }
+    delete callBase.tools
+    delete callBase.toolHistory
+    const channels = sections.map((sectionText, index) => ({
+      index,
+      sectionChars: sectionText.length,
+      queue: [],
+      waiters: [],
+      started: false,
+      done: false,
+      text: '',
+      reasoning: '',
+      usage: null,
+      error: null,
+      finishKind: null,
+      stats: {
+        index,
+        sectionChars: sectionText.length,
+        startedAt: null,
+        firstReasoningAt: null,
+        firstTextAt: null,
+        finishAt: null,
+        finishKind: null,
+        chars: 0,
+        usage: null,
+      },
+    }))
+    let active = 0
+    let nextIndex = 0
+
+    function wake(ch) {
+      const waiters = ch.waiters.splice(0)
+      for (const fn of waiters) fn()
+    }
+    function push(ch, ev) {
+      ch.queue.push(ev)
+      wake(ch)
+    }
+    async function startPump(k) {
+      const ch = channels[k]
+      ch.started = true
+      ch.stats.startedAt = Date.now()
+      noteWave(sid, k, { ...ch.stats })
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let failure = null
+        let sawOutput = false
+        try {
+          const tail = buildParallelSectionPrompt(k, sections.length, metaphor, sections[k])
+          const callOpts = { ...callBase, messages: [...finalMsgs, makeUserMessage(tail)] }
+          let raw
+          reentry.add(sid)
+          try {
+            raw = ctx.llm.stream(callOpts)
+          } finally {
+            reentry.delete(sid)
+          }
+          for await (const chunk of raw) {
+            if (!chunk || !chunk.type) continue
+            if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+              if (chunk.text) {
+                ch.reasoning += chunk.text
+                sawOutput = true
+                if (k === 0) push(ch, { kind: 'reasoning', text: chunk.text })
+              }
+              if (!ch.stats.firstReasoningAt) {
+                ch.stats.firstReasoningAt = Date.now()
+                noteWave(sid, k, { ...ch.stats })
+              }
+            } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+              if (chunk.text) {
+                ch.text += chunk.text
+                sawOutput = true
+                push(ch, { kind: 'text', text: chunk.text })
+                if (!ch.stats.firstTextAt) {
+                  ch.stats.firstTextAt = Date.now()
+                  noteWave(sid, k, { ...ch.stats })
+                }
+              }
+            } else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') {
+              if (!ch.text && typeof chunk.block.text === 'string' && chunk.block.text) {
+                ch.text += chunk.block.text
+                sawOutput = true
+                push(ch, { kind: 'text', text: chunk.block.text })
+                if (!ch.stats.firstTextAt) {
+                  ch.stats.firstTextAt = Date.now()
+                  noteWave(sid, k, { ...ch.stats })
+                }
+              }
+            } else if (chunk.type === 'usage' && chunk.usage) {
+              ch.usage = mergeUsage(ch.usage, chunk.usage)
+            } else if (chunk.type === 'finish') {
+              ch.finishKind = chunk.reason && chunk.reason.kind ? chunk.reason.kind : null
+              if (ch.finishKind === 'error' || ch.finishKind === 'aborted') {
+                failure = chunk.reason || new Error('stream ' + ch.finishKind)
+              }
+            }
+          }
+        } catch (error) {
+          failure = error
+        }
+        if (!failure) break
+        if (attempt === 0 && !sawOutput && !(callBase.signal && callBase.signal.aborted)) {
+          ch.reasoning = ''
+          ch.text = ''
+          ch.queue.length = 0
+          await new Promise((resolve) => setTimeout(resolve, 1000))
+          continue
+        }
+        ch.error = failure
+        break
+      }
+      if (ch.error && !ch.text) {
+        ch.text = '[این بخش به‌دلیل خطای سرویس کامل نشد و روان‌شناس آن را نپوشانده است.]'
+        push(ch, { kind: 'text', text: ch.text })
+      }
+      ch.stats.finishAt = Date.now()
+      ch.stats.finishKind = ch.finishKind
+      ch.stats.chars = ch.text.length
+      ch.stats.usage = ch.usage
+      noteWave(sid, k, { ...ch.stats, ...(ch.error ? { error: String(ch.error) } : {}) })
+      ch.done = true
+      wake(ch)
+    }
+    function fillSlots() {
+      while (active < maxConc && nextIndex < channels.length) {
+        const k = nextIndex++
+        active += 1
+        startPump(k).finally(() => {
+          active -= 1
+          fillSlots()
+        })
+      }
+    }
+
+    return (async function* () {
+      fillSlots()
+      let reasoningOpen = false
+      const reasoningIndex = 0
+      let nextBlockIndex = 0
+      let textIndex = 0
+      let textStarted = false
+      let reasoningText = ''
+      let fullText = ''
+      for (let k = 0; k < channels.length; k++) {
+        const ch = channels[k]
+        while (!ch.started) await new Promise((resolve) => setTimeout(resolve, 20))
+        let firstTextInSection = true
+        while (true) {
+          if (ch.queue.length) {
+            const ev = ch.queue.shift()
+            if (ev.kind === 'reasoning') {
+              if (k === 0 && !textStarted) {
+                if (!reasoningOpen) {
+                  reasoningOpen = true
+                  nextBlockIndex = Math.max(nextBlockIndex, 1)
+                  yield { type: 'block-start', index: reasoningIndex, blockType: 'reasoning' }
+                }
+                reasoningText += ev.text
+                yield { type: 'reasoning-delta', index: reasoningIndex, text: ev.text }
+              }
+            } else if (ev.kind === 'text') {
+              if (reasoningOpen) {
+                yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } }
+                reasoningOpen = false
+              }
+              if (!textStarted) {
+                textStarted = true
+                textIndex = nextBlockIndex
+                nextBlockIndex += 1
+                yield { type: 'block-start', index: textIndex, blockType: 'text' }
+              }
+              if (k > 0 && firstTextInSection && fullText.length > 0) {
+                fullText += '\n\n'
+                yield { type: 'text-delta', index: textIndex, text: '\n\n' }
+              }
+              firstTextInSection = false
+              fullText += ev.text
+              yield { type: 'text-delta', index: textIndex, text: ev.text }
+            }
+          } else if (ch.done) {
+            break
+          } else {
+            await new Promise((resolve) => ch.waiters.push(resolve))
+          }
+        }
+      }
+      if (reasoningOpen) {
+        yield { type: 'block-end', index: reasoningIndex, block: { type: 'reasoning', text: reasoningText } }
+        reasoningOpen = false
+      }
+      if (!textStarted) {
+        textStarted = true
+        textIndex = nextBlockIndex
+        yield { type: 'block-start', index: textIndex, blockType: 'text' }
+      }
+      yield { type: 'block-end', index: textIndex, block: { type: 'text', text: fullText } }
+      let totalUsage = null
+      for (const ch of channels) totalUsage = mergeUsage(totalUsage, ch.usage)
+      if (totalUsage && Object.keys(totalUsage).length) yield { type: 'usage', usage: totalUsage }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
+  }
 
   ctx.on('session/event', (session, event) => {
     if (!session || !session.id || !event) return

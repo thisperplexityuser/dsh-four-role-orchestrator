@@ -9,6 +9,10 @@
         maxSteps: 60
         narratorLogBatch: 3
         narratorTimeoutMs: 120000
+        shrinkParallelSections: true
+        shrinkParallelMinChars: 400
+        shrinkParallelMaxSections: 4
+        shrinkParallelMaxConcurrency: 3
         engineerReasoningEffort: high
         shrinkReasoningEffort: medium
         narratorReasoningEffort: high
