@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.6.0', 'package version is not 0.6.0')
+assert(pkg.version === '0.6.1', 'package version is not 0.6.1')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {

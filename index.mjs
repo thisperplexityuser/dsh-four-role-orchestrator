@@ -78,6 +78,32 @@ function isInternalUserText(text) {
   return x.startsWith('[four-role') || x.startsWith('[harness-tetralogy') || x.startsWith('[درون‌سیستمی]')
 }
 
+function defaultLatency() {
+  return {
+    engineerFinalAt: null,
+    engineerTurnEndAt: null,
+    shrinkRequestAt: null,
+    shrinkFirstReasoningAt: null,
+    shrinkFirstTextAt: null,
+    shrinkFinishAt: null,
+    shrinkFinishKind: null,
+    usage: null,
+    waves: 1,
+    parallel: false,
+    summary: null,
+  }
+}
+
+function mergeUsage(a, b) {
+  const out = { ...(a || {}) }
+  for (const [key, value] of Object.entries(b || {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = (Number(out[key]) || 0) + value
+    }
+  }
+  return out
+}
+
 function freshState(sid) {
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -107,6 +133,7 @@ function freshState(sid) {
     digest: defaultDigest(),
     capHit: null,
     narratorFeed: [],
+    latency: defaultLatency(),
   }
 }
 
@@ -241,6 +268,7 @@ export function apply(ctx, config = {}) {
   const phaseByAgent = new Map()
   const memoryWriterDisposers = new Map()
   const roleToolDisposers = new Map()
+  const narratorActive = new Map()
   const reentry = new Set()
   const maxTokens = Number(config?.maxTokens ?? 200000000)
   const maxSteps = Number(config?.maxSteps ?? 60)
@@ -273,6 +301,76 @@ export function apply(ctx, config = {}) {
 
   function logWarn(message) {
     try { ctx.logger?.warn?.('harness-tetralogy: ' + message) } catch {}
+  }
+
+  function logInfo(message) {
+    try { ctx.logger?.info?.('harness-tetralogy: ' + message) } catch {}
+  }
+
+  function noteShrinkChunk(sid, chunk) {
+    if (!chunk || !chunk.type) return
+    const cur = loadState(sid)
+    if (!cur || cur.schemaVersion !== SCHEMA_VERSION || cur.phase !== 'shrink') return
+    if (!cur.latency) cur.latency = defaultLatency()
+    const l = cur.latency
+    let changed = false
+    if (chunk.type === 'block-start' && chunk.blockType === 'reasoning' && !l.shrinkFirstReasoningAt) {
+      l.shrinkFirstReasoningAt = Date.now(); changed = true
+    } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string' && chunk.text.trim() && !l.shrinkFirstReasoningAt) {
+      l.shrinkFirstReasoningAt = Date.now(); changed = true
+    } else if (chunk.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text.trim() && !l.shrinkFirstTextAt) {
+      l.shrinkFirstTextAt = Date.now(); changed = true
+    } else if (chunk.type === 'usage' && chunk.usage) {
+      l.usage = mergeUsage(l.usage, chunk.usage); changed = true
+    } else if (chunk.type === 'finish') {
+      l.shrinkFinishAt = Date.now()
+      l.shrinkFinishKind = chunk.reason && chunk.reason.kind ? chunk.reason.kind : null
+      changed = true
+    }
+    if (changed) saveState(sid, cur)
+  }
+
+  function observeShrinkStream(stream, sid) {
+    return (async function* () {
+      if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
+        yield* []
+        return
+      }
+      for await (const chunk of stream) {
+        try { noteShrinkChunk(sid, chunk) } catch (error) { logWarn('latency chunk note failed: ' + String(error)) }
+        yield chunk
+      }
+    })()
+  }
+
+  function finalizeLatency(st) {
+    const l = { ...defaultLatency(), ...(st.latency || {}) }
+    const endAt = Date.now()
+    const engineerFinal = l.engineerFinalAt || null
+    const engineerEnd = l.engineerTurnEndAt || st.shrinkStartedAt || null
+    const firstText = l.shrinkFirstTextAt || null
+    const finish = l.shrinkFinishAt || endAt
+    const span = (a, b) => (a && b ? Math.max(0, b - a) : null)
+    const summary = {
+      engineerFinalToTurnEndMs: span(engineerFinal, engineerEnd),
+      handoffMs: span(engineerEnd, l.shrinkRequestAt),
+      requestToFirstReasoningMs: span(l.shrinkRequestAt, l.shrinkFirstReasoningAt),
+      requestToFirstTextMs: span(l.shrinkRequestAt, firstText),
+      requestToFinishMs: span(l.shrinkRequestAt, finish),
+      engineerFinalToFirstTextMs: span(engineerFinal, firstText),
+      engineerFinalToFinishMs: span(engineerFinal, finish),
+      firstTextToFinishMs: span(firstText, finish),
+      outputChars: (st.lastShrinkText || '').length,
+      finishKind: l.shrinkFinishKind,
+      waves: l.waves || 1,
+      parallel: !!l.parallel,
+      usage: l.usage || null,
+      finishedAt: endAt,
+    }
+    l.shrinkEndAt = endAt
+    l.summary = summary
+    st.latency = l
+    logInfo('latency ' + JSON.stringify(summary))
   }
 
   const DEFAULT_ROLE_EFFORTS = {
@@ -714,8 +812,18 @@ export function apply(ctx, config = {}) {
     phaseByAgent.set(agent.id, rec)
   }
 
+  function cancelActiveNarrator(sid, reason) {
+    const rec = narratorActive.get(sid)
+    if (!rec) return
+    narratorActive.delete(sid)
+    logInfo('cancelling active narrator: ' + reason)
+    try { rec.ac?.abort?.() } catch {}
+    try { rec.activation?.dispose?.() } catch {}
+  }
+
   function disposeAgent(agent) {
     try { clearAllRoleTimeouts(agent.id) } catch {}
+    try { cancelActiveNarrator(agent.id, 'agent disposed') } catch {}
     const prev = phaseByAgent.get(agent.id)
     if (!prev) return
     try { prev.promptDispose?.() } catch {}
@@ -748,6 +856,7 @@ export function apply(ctx, config = {}) {
 
   function finishWithoutShrink(agent, st) {
     const sid = agent.id
+    cancelActiveNarrator(sid, 'shrink disabled')
     clearRoleTimeout(sid, 'engineer')
     clearRoleTimeout(sid, 'shrink')
     st.phase = 'idle'
@@ -772,10 +881,13 @@ export function apply(ctx, config = {}) {
   function startShrink(agent, st) {
     const sid = agent.id
     if (!roleEnabled(st, 'shrink')) { finishWithoutShrink(agent, st); return }
+    cancelActiveNarrator(sid, 'shrink start')
     clearRoleTimeout(sid, 'engineer')
     st.phase = 'shrink'
     st.bundleText = buildBundle(st)
     st.shrinkStartedAt = Date.now()
+    const priorEngineerFinal = st.latency && st.latency.engineerFinalAt ? st.latency.engineerFinalAt : null
+    st.latency = { ...defaultLatency(), engineerFinalAt: priorEngineerFinal, engineerTurnEndAt: st.shrinkStartedAt }
     st.triggerId = null
     saveState(sid, st)
     applyPhase(agent, 'shrink')
@@ -887,10 +999,11 @@ export function apply(ctx, config = {}) {
     d.narratorInFlight = true
     saveState(sid, st)
     let timer = null
+    let ac = null
     try {
       const digest = digestText(st, digestChars)
       const prompt = `[خلاصه وضعیت مهندس]\n${digest}\n\n[دستور]\nتو ناظر این کار هستی. همین الان ۳ خط تازه از افکار یا فراخوانی ابزار یا خروجی مهندس (بر اساس همان چیزی که در رابط کاربری نمایش داده می‌شود) گذشته است. یک پیام فارسی دقیق، روشن و نسبتاً کامل در ۳ تا ۵ جمله بنویس. بگو چه ابزاری اجرا شد، با چه ورودی یا هدفی، نتیجه‌اش چه بود، و الان مهندس مشغول چه کاری است. فقط از اطلاعات همین خلاصه استفاده کن؛ چیزی از خودت اضافه نکن. عدد، مسیر، نام ابزار و خروجی مهم را عیناً نقل کن. هرگز فقط بنویس SILENT؛ همیشه یک گزارش کوتاه اما دقیق بنویس.`
-      const ac = new AbortController()
+      ac = new AbortController()
       const narratorOptions = roleAgentOptions(agent, 'narrator', st)
       const narratorTimeoutMsNow = roleTimeoutMs(st, 'narrator') || narratorTimeoutMs
       const activation = await ctx.subagents.startActivation({
@@ -903,6 +1016,8 @@ export function apply(ctx, config = {}) {
         signal: ac.signal,
         ...(narratorOptions ? { agentOptions: narratorOptions } : {}),
       })
+      const activeRecord = { ac, activation, at: Date.now() }
+      narratorActive.set(sid, activeRecord)
       const resultPromise = Promise.resolve(activation.result).catch((error) => ({ __error: error }))
       const timeoutPromise = new Promise((resolve) => { timer = setTimeout(() => resolve({ __timeout: true }), narratorTimeoutMsNow) })
       const result = await Promise.race([resultPromise, timeoutPromise])
@@ -924,7 +1039,8 @@ export function apply(ctx, config = {}) {
       }
       if (text.startsWith('[راوی]')) text = text.slice(6).trim()
       else if (text.startsWith('**راوی**')) text = text.replace(/^\*\*راوی\*\*[:\s]*/, '').trim()
-      if (text) {
+      const live = loadState(sid)
+      if (text && live && live.phase === 'engineer') {
         d.narratorHistory = [...(d.narratorHistory || []), trunc(text, 1200)].slice(-5)
         st.narratorFeed = [...(st.narratorFeed || []), { id: randomUUID(), at: Date.now(), text }].slice(-50)
       }
@@ -937,6 +1053,7 @@ export function apply(ctx, config = {}) {
       saveState(sid, st)
     } finally {
       if (timer) clearTimeout(timer)
+      if (narratorActive.get(sid)?.ac === ac) narratorActive.delete(sid)
       d.narratorInFlight = false
       saveState(sid, st)
     }
@@ -1218,6 +1335,10 @@ ${packet}
 
   function buildShrinkMessages(msgs, st) {
     const keepShrink = new Set(st.shrinkMsgIds || [])
+    const bundledUserTexts = new Set([
+      String(st.originalPrompt || '').trim(),
+      ...(Array.isArray(st.steers) ? st.steers.map((x) => String((x && x.text) || '').trim()) : []),
+    ].filter(Boolean))
     const items = []
     for (const m of msgs || []) {
       if (!m || !m.role) continue
@@ -1235,6 +1356,10 @@ ${packet}
         if (!m.source || m.source.kind !== 'user') continue
         const text = allText(m).trim()
         if (!text || isInternalUserText(text)) continue
+        // The bundle already carries the original prompt and every steer;
+        // keeping those same messages again in user history both wastes
+        // tokens and breaks a stable cached prefix.
+        if (bundledUserTexts.has(text)) continue
         items.push({ role: 'user', text })
       } else if (m.role === 'assistant') {
         if (!m.id || !keepShrink.has(m.id)) continue
@@ -1339,13 +1464,23 @@ ${packet}
       // The shrink model must receive neither tool schemas nor their history.
       delete newOpts.tools
       delete newOpts.toolHistory
+      const cur = loadState(sid)
+      if (cur && cur.schemaVersion === SCHEMA_VERSION) {
+        if (!cur.latency) cur.latency = defaultLatency()
+        if (!cur.latency.shrinkRequestAt) {
+          cur.latency.shrinkRequestAt = Date.now()
+          saveState(sid, cur)
+        }
+      }
     }
     reentry.add(sid)
+    let stream
     try {
-      return ctx.llm.stream(newOpts)
+      stream = ctx.llm.stream(newOpts)
     } finally {
       reentry.delete(sid)
     }
+    return shrinkPhase ? observeShrinkStream(stream, sid) : stream
   }, { global: true, prepend: true })
 
   ctx.on('session/event', (session, event) => {
@@ -1378,6 +1513,10 @@ ${packet}
         if (reasoning.trim()) recordSecEvent(sid, 'engineer-reasoning', reasoning, event.time || Date.now())
         if (txt) {
           st.engineerReport = txt
+          if (!blocks.some((b) => b && b.type === 'tool-call')) {
+            if (!st.latency) st.latency = defaultLatency()
+            st.latency.engineerFinalAt = event.time || Date.now()
+          }
           d.logCount = (d.logCount || 0) + 1
           d.logs = [...(d.logs || []), { n: d.logCount, kind: 'text', text: trunc(txt, 900), at: event.time || Date.now() }].slice(-200)
           recordSecEvent(sid, 'engineer-text', txt, event.time || Date.now())
@@ -1470,6 +1609,7 @@ ${packet}
         st.numericWarnings = warnings
         logWarn('numeric warning on ' + sid + ': ' + warnings.join(', '))
       }
+      finalizeLatency(st)
       st.phase = 'idle'
       st.finishedAt = Date.now()
       st.triggerId = null
