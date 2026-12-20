@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.7.1', 'package version is not 0.7.1')
+assert(pkg.version === '0.7.2', 'package version is not 0.7.2')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {
@@ -34,10 +34,15 @@ assert(client.includes('plugins.bundle.config') && client.includes("key: 'harnes
 assert(client.includes('function PluginRoleSettingsPanel'), 'plugin page settings component is missing')
 
 const engineerPrompt = read('prompts/engineer.txt')
-assert(engineerPrompt.includes('اگر ابزار مرورگر در دسترس نبود'), 'engineer prompt lacks the no-browser fallback')
+assert(engineerPrompt.includes('web_fetch (یا anysearch_search)'), 'engineer prompt lacks the web_fetch path')
+assert(engineerPrompt.includes('browser_read'), 'engineer prompt lacks browser_read fallback')
 assert(engineerPrompt.includes('هیچ ابزاری را که در فهرست ابزارهایت نیست صدا نزن'), 'engineer prompt lacks the missing-tool rule')
-assert(!engineerPrompt.includes('برای خواندن صفحه فقط از browser_extract_text'), 'engineer prompt still forces browser_extract_text')
+assert(!engineerPrompt.includes('browser_extract_text با selector'), 'engineer prompt still refers to browser_extract_text')
+assert(!engineerPrompt.includes('browser_snapshot را فقط'), 'engineer prompt still refers to browser_snapshot')
 const patchYml = read('cordis.patch.yml')
+assert(patchYml.includes('browser_read'), 'bundle engineer prompt lacks browser_read fallback')
+assert(patchYml.includes('general.general'), 'bundle engineer prompt lacks the AnySearch leaf-tag rule')
+assert(!patchYml.includes('browser_snapshot را فقط'), 'bundle engineer prompt still refers to browser_snapshot')
 assert((patchYml.match(/webFetchMaxChars: 20000/g) || []).length === 1, 'bundle webFetchMaxChars is not 20000')
 assert((patchYml.match(/fetchMaxOutputChars: 20000/g) || []).length === 1, 'tool-web fetchMaxOutputChars is not 20000')
 assert(!patchYml.includes('اگر web_search یا web_fetch در دسترس بود، اول آن‌ها را امتحان کن'), 'old browser-first prompt text still exists')
@@ -62,7 +67,7 @@ mod.apply(ctx, {})
 const created = handlers.get('agent/created')
 assert(typeof created === 'function', 'agent/created handler missing')
 
-const sampleTools = ['read', 'pwsh', 'web_search', 'web_fetch', 'anysearch_capabilities', 'cua_run_code', 'memory_search', 'memory_snapshot', 'memory_health', 'memory_source', 'memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan', 'unrelated_extra_tool']
+const sampleTools = ['read', 'pwsh', 'web_search', 'web_fetch', 'browser_read', 'anysearch_capabilities', 'cua_run_code', 'memory_search', 'memory_snapshot', 'memory_health', 'memory_source', 'memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan', 'unrelated_extra_tool']
 async function restrictionsFor(preset) {
   const calls = []
   const agent = {

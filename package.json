@@ -1,6 +1,6 @@
 {
   "name": "harness-tetralogy",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Harness Tetralogy — engineer, Clinical Shrink, Snitch narrator, and trusted-memory secretary orchestration for DeepSeek Harness.",
   "type": "module",
   "main": "./index.mjs",

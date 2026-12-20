@@ -120,6 +120,12 @@ dsh plugin --profile web remove harness-tetralogy
 - جریان‌های موازی در همان درخواست روان‌شناس و با حذف کامل ابزارها ادغام می‌شوند؛ خطا در بخش‌های دوم به بعد یک بار تکرار می‌شود و در صورت تکرار، نبود آن بخش صریحاً گزارش می‌شود.
 - پیکربندی: `shrinkParallelSections`، `shrinkParallelMinChars`، `shrinkParallelMaxSections`، `shrinkParallelMaxConcurrency`.
 
+## نسخهٔ 0.7.2 — هم‌خوانی پرامت مهندس با ابزارهای واقعی وب
+
+- پرامت مهندس دیگر به `browser_extract_text` و `browser_snapshot` اشاره نمی‌کند.
+- مسیر وب: اول `web_search`/`web_fetch`، بعد `browser_read` برای صفحه‌های JS یا نیازمند ورود؛ `browser_read` جایگزین عبور از Cloudflare نیست.
+- راهنمای AnySearch اضافه شد: برچسب کامل، پارامترها داخل `params`، و معنای واقعی `includeContent`.
+
 ## نسخهٔ 0.7.1 — پایداری بعد از به‌روزرسانی و اصلاح متن وب
 
 - هنگام تخلیه یا جایگزینی پلاگین، پرامپت‌ها و محدودیت‌های گذاشته‌شده روی سشن‌های باز پس گرفته می‌شوند تا اثر پلاگین قدیمی باقی نماند.
