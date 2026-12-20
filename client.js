@@ -387,11 +387,14 @@ window.__ModuleLoader__.load({
       return res.json()
     }
 
-    async function saveRoleSettings(sessionId, roles) {
+    async function saveRoleSettings(sessionId, roles, maxSteps) {
+      const payload = sessionId ? { sessionId } : {}
+      if (roles !== undefined) payload.roles = roles
+      if (maxSteps !== undefined) payload.maxSteps = maxSteps
       const res = await fetch(SETTINGS_API, {
         method: 'POST', credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(sessionId ? { sessionId, roles } : { roles }),
+        body: JSON.stringify(payload),
       })
       if (!res.ok) throw new Error('settings HTTP ' + res.status)
       return res.json()
@@ -422,6 +425,12 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [roles, setRoles] = React.useState(null)
       const [efforts, setEfforts] = React.useState(ROLE_EFFORTS)
+      const [maxSteps, setMaxSteps] = React.useState(null)
+      const [maxStepsDraft, setMaxStepsDraft] = React.useState('60')
+      const [maxStepsLimits, setMaxStepsLimits] = React.useState({ min: 1, max: 1000 })
+      const [maxStepsSaving, setMaxStepsSaving] = React.useState(false)
+      const [maxStepsSaved, setMaxStepsSaved] = React.useState(false)
+      const maxStepsTimer = React.useRef(null)
       const [loading, setLoading] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
       const [saved, setSaved] = React.useState(false)
@@ -446,11 +455,16 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError('')
         setSaved(false)
+        setMaxStepsSaved(false)
         fetchRoleSettings(sessionId).then((data) => {
           if (cancelled) return
           if (data && data.ok) {
             setRoles(data.roles || {})
             setEfforts(Array.isArray(data.effortOptions) && data.effortOptions.length ? data.effortOptions : ROLE_EFFORTS)
+            const steps = Number(data.maxSteps || 60)
+            setMaxSteps(steps)
+            setMaxStepsDraft(String(steps))
+            setMaxStepsLimits(data.maxStepsLimits || { min: 1, max: 1000 })
           } else {
             setError('Cannot load settings')
           }
@@ -469,7 +483,62 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKey)
       }, [open])
 
+      React.useEffect(() => () => {
+        if (maxStepsTimer.current) clearTimeout(maxStepsTimer.current)
+      }, [])
+
       if (!visible) return null
+
+      const maxStepsMin = Number(maxStepsLimits && maxStepsLimits.min) || 1
+      const maxStepsMax = Number(maxStepsLimits && maxStepsLimits.max) || 1000
+
+      const commitMaxSteps = async (value) => {
+        if (!sessionId) return
+        if (maxStepsTimer.current) { clearTimeout(maxStepsTimer.current); maxStepsTimer.current = null }
+        const number = Number(value)
+        if (!Number.isInteger(number) || number < maxStepsMin || number > maxStepsMax) {
+          setError(`Steps must be an integer from ${maxStepsMin} to ${maxStepsMax}`)
+          setMaxStepsSaved(false)
+          return
+        }
+        if (number === maxSteps) {
+          setMaxStepsDraft(String(number))
+          setError('')
+          return
+        }
+        setMaxStepsSaving(true)
+        setError('')
+        setMaxStepsSaved(false)
+        try {
+          const data = await saveRoleSettings(sessionId, undefined, number)
+          if (data && data.ok) {
+            const savedSteps = Number(data.maxSteps || number)
+            setMaxSteps(savedSteps)
+            setMaxStepsDraft(String(savedSteps))
+            setMaxStepsSaved(true)
+            setSaved(false)
+          } else {
+            setError('Save failed')
+          }
+        } catch {
+          setError('Save failed')
+        } finally {
+          setMaxStepsSaving(false)
+        }
+      }
+
+      const changeMaxStepsDraft = (raw) => {
+        setMaxStepsDraft(raw)
+        setMaxStepsSaved(false)
+        setError('')
+        if (maxStepsTimer.current) clearTimeout(maxStepsTimer.current)
+        const number = Number(raw)
+        if (!Number.isInteger(number) || number < maxStepsMin || number > maxStepsMax) return
+        maxStepsTimer.current = setTimeout(() => {
+          maxStepsTimer.current = null
+          commitMaxSteps(raw)
+        }, 450)
+      }
 
       const updateRole = (role, patch) => {
         setRoles((prev) => {
@@ -497,13 +566,28 @@ window.__ModuleLoader__.load({
 
       const onSave = async () => {
         if (!sessionId || !roles) return
+        if (maxStepsTimer.current) { clearTimeout(maxStepsTimer.current); maxStepsTimer.current = null }
+        let stepsForSave = maxSteps === null ? undefined : maxSteps
+        if (maxStepsDraft !== '') {
+          const number = Number(maxStepsDraft)
+          if (!Number.isInteger(number) || number < maxStepsMin || number > maxStepsMax) {
+            setError(`Steps must be an integer from ${maxStepsMin} to ${maxStepsMax}`)
+            return
+          }
+          stepsForSave = number
+        }
         setSaving(true)
         setError('')
         try {
-          const data = await saveRoleSettings(sessionId, roles)
+          const data = await saveRoleSettings(sessionId, roles, stepsForSave)
           if (data && data.ok) {
             setRoles(data.roles || roles)
+            if (data.maxSteps !== undefined) {
+              setMaxSteps(Number(data.maxSteps))
+              setMaxStepsDraft(String(Number(data.maxSteps)))
+            }
             setSaved(true)
+            setMaxStepsSaved(false)
           } else {
             setError('Save failed')
           }
@@ -563,7 +647,35 @@ window.__ModuleLoader__.load({
             'Per-session settings. Engineer is fixed as the main role. Timeout 0 means no limit for Engineer and Shrink.'),
           loading ? h('div', { style: { fontSize: '12px', color: muted, padding: '12px 0' } }, 'Loading...') : null,
           error ? h('div', { style: { fontSize: '11px', color: '#d9534f', margin: '6px 0' } }, error) : null,
-          !loading && roles ? ROLE_ROWS.map((row) => {
+          !loading && roles ? h(
+            React.Fragment,
+            null,
+            h(
+              'div',
+              { style: { padding: '8px 0', borderTop: '0.5px solid ' + border } },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600, flex: '1 1 auto' } }, 'Engineer max steps'),
+                maxStepsSaving ? h('span', { style: { fontSize: '10px', color: muted } }, 'Saving...') : null,
+                maxStepsSaved ? h('span', { style: { fontSize: '10px', color: '#2e8b57' } }, 'Saved') : null,
+                h('input', {
+                  type: 'number', min: maxStepsMin, max: maxStepsMax, step: 1,
+                  value: maxStepsDraft,
+                  disabled: saving || maxStepsSaving,
+                  'data-four-role-max-steps': '',
+                  onChange: (event) => changeMaxStepsDraft(event.target.value),
+                  onBlur: (event) => commitMaxSteps(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event && event.key === 'Enter') { event.preventDefault(); commitMaxSteps(event.target.value) }
+                  },
+                  style: { width: '62px', height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', padding: '0 4px', boxSizing: 'border-box', fontFamily: 'inherit' },
+                }),
+              ),
+              h('div', { style: { fontSize: '10px', color: muted, marginTop: '4px', lineHeight: 1.5 } },
+                'Applies to this chat immediately; lowering below the current step count stops the engineer.'),
+            ),
+            ROLE_ROWS.map((row) => {
             const value = Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (roles[row.key] || {}))
             const timeoutSeconds = Math.max(0, Math.round(Number(value.timeoutMs || 0) / 1000))
             const disabled = saving
@@ -618,7 +730,8 @@ window.__ModuleLoader__.load({
                 h('span', { style: { fontSize: '10px', color: muted } }, 's'),
               ),
             )
-          }) : null,
+          }) )
+          : null,
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', marginTop: '10px', paddingTop: '10px', borderTop: '0.5px solid ' + border } },
@@ -662,6 +775,9 @@ window.__ModuleLoader__.load({
       if (props && props.view && props.view !== 'page') return null
       const [roles, setRoles] = React.useState(null)
       const [efforts, setEfforts] = React.useState(ROLE_EFFORTS)
+      const [maxSteps, setMaxSteps] = React.useState(60)
+      const [maxStepsDraft, setMaxStepsDraft] = React.useState('60')
+      const [maxStepsLimits, setMaxStepsLimits] = React.useState({ min: 1, max: 1000 })
       const [loading, setLoading] = React.useState(true)
       const [saving, setSaving] = React.useState(false)
       const [saved, setSaved] = React.useState(false)
@@ -675,6 +791,10 @@ window.__ModuleLoader__.load({
           if (data && data.ok) {
             setRoles(data.roles || {})
             setEfforts(Array.isArray(data.effortOptions) && data.effortOptions.length ? data.effortOptions : ROLE_EFFORTS)
+            const steps = Number(data.maxSteps || 60)
+            setMaxSteps(steps)
+            setMaxStepsDraft(String(steps))
+            setMaxStepsLimits(data.maxStepsLimits || { min: 1, max: 1000 })
             setError('')
           } else {
             setError('Cannot load settings')
@@ -696,12 +816,23 @@ window.__ModuleLoader__.load({
 
       const onSave = async () => {
         if (!roles) return
+        const stepsMin = Number(maxStepsLimits && maxStepsLimits.min) || 1
+        const stepsMax = Number(maxStepsLimits && maxStepsLimits.max) || 1000
+        const steps = Number(maxStepsDraft)
+        if (!Number.isInteger(steps) || steps < stepsMin || steps > stepsMax) {
+          setError(`Steps must be an integer from ${stepsMin} to ${stepsMax}`)
+          return
+        }
         setSaving(true)
         setError('')
         try {
-          const data = await saveRoleSettings(null, roles)
+          const data = await saveRoleSettings(null, roles, steps)
           if (data && data.ok) {
             setRoles(data.roles || roles)
+            if (data.maxSteps !== undefined) {
+              setMaxSteps(Number(data.maxSteps))
+              setMaxStepsDraft(String(Number(data.maxSteps)))
+            }
             setSaved(true)
           } else {
             setError('Save failed')
@@ -733,6 +864,25 @@ window.__ModuleLoader__.load({
           'Plugin-wide defaults for new Harness Tetralogy sessions. Per-session overrides from a chat header take precedence. Engineer is fixed as the main role. Timeout 0 means no limit for Engineer and Shrink.'),
         loading && !roles ? h('div', { style: { fontSize: '12px', color: muted, padding: '12px 0' } }, 'Loading...') : null,
         error ? h('div', { style: { fontSize: '11px', color: '#d9534f', margin: '6px 0' } }, error) : null,
+        !loading && roles ? h(
+          'div',
+          { style: { padding: '8px 0', borderTop: '0.5px solid ' + border } },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, flex: '1 1 auto' } }, 'Engineer max steps'),
+            h('input', {
+              type: 'number', min: Number(maxStepsLimits && maxStepsLimits.min) || 1, max: Number(maxStepsLimits && maxStepsLimits.max) || 1000, step: 1,
+              value: maxStepsDraft,
+              disabled: saving,
+              'data-harness-tetralogy-plugin-max-steps': '',
+              onChange: (event) => { setMaxStepsDraft(event.target.value); setSaved(false) },
+              style: { width: '62px', height: '24px', fontSize: '11px', color: primary, background: fieldBg, border: '0.5px solid ' + border, borderRadius: '5px', padding: '0 4px', boxSizing: 'border-box', fontFamily: 'inherit' },
+            }),
+          ),
+          h('div', { style: { fontSize: '10px', color: muted, marginTop: '4px', lineHeight: 1.5 } },
+            'Default maximum engineer steps per task (1–1000). A per-chat override takes precedence.'),
+        ) : null,
         !loading && roles ? ROLE_ROWS.map((row) => {
           const value = Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (roles[row.key] || {}))
           const timeoutSeconds = Math.max(0, Math.round(Number(value.timeoutMs || 0) / 1000))

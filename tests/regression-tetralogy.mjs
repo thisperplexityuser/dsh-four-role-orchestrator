@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.7.2', 'package version is not 0.7.2')
+assert(pkg.version === '0.8.0', 'package version is not 0.8.0')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {
@@ -32,6 +32,9 @@ assert(!saveChunk.includes('var(--dsw-alias-brand-primary') && !saveChunk.includ
 assert(!/ROLE_ROWS[\s\S]{0,400}verifier/.test(client), 'verifier row still exists in role settings')
 assert(client.includes('plugins.bundle.config') && client.includes("key: 'harness-tetralogy'"), 'plugin page settings slot is missing')
 assert(client.includes('function PluginRoleSettingsPanel'), 'plugin page settings component is missing')
+assert(client.includes("'data-four-role-max-steps'") || client.includes('data-four-role-max-steps'), 'per-chat maxSteps field is missing')
+assert(client.includes("'data-harness-tetralogy-plugin-max-steps'"), 'plugin-page maxSteps field is missing')
+assert(client.includes('saveRoleSettings(sessionId, undefined, number)'), 'per-chat maxSteps autosave is missing')
 
 const engineerPrompt = read('prompts/engineer.txt')
 assert(engineerPrompt.includes('web_fetch (یا anysearch_search)'), 'engineer prompt lacks the web_fetch path')

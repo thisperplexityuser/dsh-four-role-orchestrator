@@ -138,6 +138,19 @@ function freshState(sid) {
   }
 }
 
+const MAX_STEPS_MIN = 1
+const MAX_STEPS_MAX = 1000
+const DEFAULT_MAX_STEPS = 60
+
+function normalizeMaxSteps(value, fallback = DEFAULT_MAX_STEPS) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  const integer = Math.round(number)
+  if (integer < MAX_STEPS_MIN || integer > MAX_STEPS_MAX) return fallback
+  return integer
+}
+
 function toLatinDigits(s) {
   const fa = '۰۱۲۳۴۵۶۷۸۹'
   const ar = '٠١٢٣٤٥٦٧٨٩'
@@ -423,7 +436,7 @@ export function apply(ctx, config = {}) {
   const narratorActive = new Map()
   const reentry = new Set()
   const maxTokens = Number(config?.maxTokens ?? 200000000)
-  const maxSteps = Number(config?.maxSteps ?? 60)
+  const maxStepsConfig = normalizeMaxSteps(config?.maxSteps, DEFAULT_MAX_STEPS)
   const narratorLogBatch = Number(config?.narratorLogBatch ?? 3)
   const narratorTimeoutMs = Number(config?.narratorTimeoutMs ?? 120000)
   const digestChars = Number(config?.digestChars ?? 9000)
@@ -601,16 +614,27 @@ export function apply(ctx, config = {}) {
     }
     return roleDefaultsCache
   }
-  function saveStoredRoleDefaults(roles) {
+  function saveStoredRoleDefaults(roles, nextMaxSteps = defaultMaxSteps()) {
     ensureDir()
     const tmp = ROLE_DEFAULTS_FILE + '.tmp-' + process.pid + '-' + Date.now()
-    fs.writeFileSync(tmp, JSON.stringify(roles, null, 2))
+    const payload = { ...roles, maxSteps: normalizeMaxSteps(nextMaxSteps, maxStepsConfig) }
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2))
     fs.renameSync(tmp, ROLE_DEFAULTS_FILE)
-    roleDefaultsCache = roles
+    roleDefaultsCache = payload
     roleDefaultsLoaded = true
   }
   function defaultRoleSettings() {
     return normalizeRoleSettings(loadStoredRoleDefaults(), configuredRoleSettings())
+  }
+  function defaultMaxSteps() {
+    const stored = loadStoredRoleDefaults()
+    return normalizeMaxSteps(stored && stored.maxSteps, maxStepsConfig)
+  }
+  function effectiveMaxSteps(st) {
+    if (st && st.maxSteps !== undefined && st.maxSteps !== null && st.maxSteps !== '') {
+      return normalizeMaxSteps(st.maxSteps, defaultMaxSteps())
+    }
+    return defaultMaxSteps()
   }
 
   function effectiveRoleSettings(st) {
@@ -771,7 +795,8 @@ export function apply(ctx, config = {}) {
       ? st.narratorFeed.slice(-50).map((x) => ({ id: x.id, at: x.at, text: String(x.text || '') }))
       : []
     const last = feed[feed.length - 1]
-    const revision = [feed.length, last ? last.at : 0, d.logCount || 0, d.tokens || 0, st && st.phase || 'idle', st && st.capHit && st.capHit.at || 0].join(':')
+    const allowedMaxSteps = effectiveMaxSteps(st)
+    const revision = [feed.length, last ? last.at : 0, d.logCount || 0, d.tokens || 0, st && st.phase || 'idle', st && st.capHit && st.capHit.at || 0, allowedMaxSteps].join(':')
     return {
       ok: true,
       sessionId: sid,
@@ -779,7 +804,7 @@ export function apply(ctx, config = {}) {
       phase: st && st.phase || 'idle',
       tokens: Number(d.tokens || 0),
       stepCount: Number(d.stepCount || 0),
-      maxSteps: Number(maxSteps || 0),
+      maxSteps: allowedMaxSteps,
       maxTokens: Number(maxTokens || 0),
       loopFlag: !!d.loopFlag,
       capHit: st && st.capHit || null,
@@ -819,6 +844,8 @@ export function apply(ctx, config = {}) {
         ok: true,
         scope: 'global',
         roles: defaultRoleSettings(),
+        maxSteps: defaultMaxSteps(),
+        maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
         effortOptions: EFFORT_OPTIONS,
         updatedAt: Date.now(),
       }
@@ -833,6 +860,8 @@ export function apply(ctx, config = {}) {
       isFourRole,
       phase: (st && st.phase) || 'idle',
       roles: effectiveRoleSettings(st),
+      maxSteps: effectiveMaxSteps(st),
+      maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
       effortOptions: EFFORT_OPTIONS,
       updatedAt: Date.now(),
     }
@@ -857,15 +886,20 @@ export function apply(ctx, config = {}) {
           try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
           const sid = String(body && body.sessionId || '')
           if (!sid) {
-            if (!body || typeof body.roles !== 'object' || body.roles === null) {
-              return Response.json({ ok: false, error: 'roles required' }, { status: 400, headers })
+            const hasRoles = !!(body && typeof body.roles === 'object' && body.roles !== null)
+            const hasMaxSteps = !!(body && body.maxSteps !== undefined)
+            if (!hasRoles && !hasMaxSteps) {
+              return Response.json({ ok: false, error: 'roles or maxSteps required' }, { status: 400, headers })
             }
-            const next = normalizeRoleSettings(body.roles, configuredRoleSettings())
-            saveStoredRoleDefaults(next)
+            const next = normalizeRoleSettings(hasRoles ? body.roles : defaultRoleSettings(), configuredRoleSettings())
+            const nextMaxSteps = hasMaxSteps ? normalizeMaxSteps(body.maxSteps, defaultMaxSteps()) : defaultMaxSteps()
+            saveStoredRoleDefaults(next, nextMaxSteps)
             return Response.json({
               ok: true,
               scope: 'global',
               roles: defaultRoleSettings(),
+              maxSteps: defaultMaxSteps(),
+              maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
               effortOptions: EFFORT_OPTIONS,
               updatedAt: Date.now(),
             }, { headers })
@@ -877,10 +911,24 @@ export function apply(ctx, config = {}) {
           if (!isFourRole || !cur || cur.schemaVersion !== SCHEMA_VERSION) {
             return Response.json({ ok: false, error: 'not a Harness Tetralogy session' }, { status: 404, headers })
           }
-          const next = normalizeRoleSettings(body && body.roles, effectiveRoleSettings(cur))
+          const hasSessionRoles = !!(body && body.roles !== undefined)
+          const next = normalizeRoleSettings(hasSessionRoles ? body.roles : effectiveRoleSettings(cur), effectiveRoleSettings(cur))
           cur.roleSettings = next
+          const hasSessionMaxSteps = !!(body && body.maxSteps !== undefined)
+          if (hasSessionMaxSteps) {
+            const priorMaxSteps = effectiveMaxSteps(cur)
+            const nextMaxSteps = normalizeMaxSteps(body.maxSteps, priorMaxSteps)
+            cur.maxSteps = nextMaxSteps
+            if (cur.capHit && cur.capHit.kind === 'steps' && nextMaxSteps > cur.capHit.value) {
+              cur.capHit = null
+            }
+          }
           saveState(sid, cur)
-          if (agent) {
+          if (hasSessionMaxSteps && agent && cur.phase === 'engineer') {
+            const d = ensureDigest(cur)
+            if (d.stepCount >= effectiveMaxSteps(cur)) maybeCap(agent, cur, d)
+          }
+          if (agent && hasSessionRoles) {
             if (cur.phase === 'engineer' || cur.phase === 'shrink') applyModelEffort(agent, cur.phase, cur)
             if (cur.phase === 'engineer') {
               clearRoleTimeout(sid, 'engineer')
@@ -896,6 +944,8 @@ export function apply(ctx, config = {}) {
             isFourRole: true,
             phase: cur.phase || 'idle',
             roles: effectiveRoleSettings(cur),
+            maxSteps: effectiveMaxSteps(cur),
+            maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
             effortOptions: EFFORT_OPTIONS,
             updatedAt: Date.now(),
           }, { headers })
@@ -1130,10 +1180,11 @@ export function apply(ctx, config = {}) {
 
   function maybeCap(agent, st, d) {
     if (st.capHit) return
+    const allowedMaxSteps = effectiveMaxSteps(st)
     const hit = d.tokens >= maxTokens
       ? { kind: 'tokens', value: d.tokens, limit: maxTokens }
-      : d.stepCount >= maxSteps
-        ? { kind: 'steps', value: d.stepCount, limit: maxSteps }
+      : d.stepCount >= allowedMaxSteps
+        ? { kind: 'steps', value: d.stepCount, limit: allowedMaxSteps }
         : null
     if (!hit) return
     st.capHit = { ...hit, at: Date.now() }
@@ -1471,6 +1522,8 @@ ${packet}
       fresh.seenUserIds = userMessages.map((m) => m.id)
       if (st && st.schemaVersion === SCHEMA_VERSION) {
         fresh.narratorFeed = Array.isArray(st.narratorFeed) ? st.narratorFeed.slice(-50) : []
+        if (st.roleSettings) fresh.roleSettings = st.roleSettings
+        if (st.maxSteps !== undefined && st.maxSteps !== null && st.maxSteps !== '') fresh.maxSteps = st.maxSteps
       }
       saveState(sid, fresh)
       applyPhase(agent, 'engineer')
