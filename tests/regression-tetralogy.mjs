@@ -13,7 +13,7 @@ const pkg = JSON.parse(read('package.json'))
 const mod = await import(new URL('../index.mjs?tetralogy=' + Date.now(), import.meta.url))
 assert(mod.name === 'harness-tetralogy', 'module name is not harness-tetralogy')
 assert(pkg.name === 'harness-tetralogy', 'package name is not harness-tetralogy')
-assert(pkg.version === '0.8.0', 'package version is not 0.8.0')
+assert(pkg.version === '0.8.1', 'package version is not 0.8.1')
 
 const files = ['index.mjs', 'client.js', 'cordis.patch.yml', 'prompts/shrink.txt', 'prompts/engineer.txt', 'README.md']
 for (const f of files) {
@@ -47,6 +47,9 @@ assert(patchYml.includes('browser_read'), 'bundle engineer prompt lacks browser_
 assert(patchYml.includes('general.general'), 'bundle engineer prompt lacks the AnySearch leaf-tag rule')
 assert(!patchYml.includes('browser_snapshot را فقط'), 'bundle engineer prompt still refers to browser_snapshot')
 assert((patchYml.match(/webFetchMaxChars: 20000/g) || []).length === 1, 'bundle webFetchMaxChars is not 20000')
+assert(patchYml.includes('secMaxChars: 60000'), 'bundle secMaxChars is not 60000')
+assert(patchYml.includes('secVeryHotIntervalMs: 1200000'), 'bundle secVeryHotIntervalMs is not 1200000')
+assert(patchYml.includes('secSlowIntervalMs: 7200000'), 'bundle secSlowIntervalMs is not 7200000')
 assert((patchYml.match(/fetchMaxOutputChars: 20000/g) || []).length === 1, 'tool-web fetchMaxOutputChars is not 20000')
 assert(!patchYml.includes('اگر web_search یا web_fetch در دسترس بود، اول آن‌ها را امتحان کن'), 'old browser-first prompt text still exists')
 const indexText = read('index.mjs')

@@ -19,13 +19,13 @@
         secretaryReasoningEffort: medium
         engineerTimeoutMs: 0
         shrinkTimeoutMs: 0
-        secVeryHotIntervalMs: 600000
-        secHotIntervalMs: 900000
-        secNormalIntervalMs: 1800000
-        secSlowIntervalMs: 3600000
+        secVeryHotIntervalMs: 1200000
+        secHotIntervalMs: 1800000
+        secNormalIntervalMs: 3600000
+        secSlowIntervalMs: 7200000
         secRetryMs: 30000
         secTimeoutMs: 180000
-        secMaxChars: 12000
+        secMaxChars: 60000
         browserExtractMaxChars: 3500
         browserSnapshotMaxChars: 6000
         browserLinksMaxChars: 3000

@@ -444,15 +444,15 @@ export function apply(ctx, config = {}) {
   const shrinkParallelMinChars = Number(config?.shrinkParallelMinChars ?? 700)
   const shrinkParallelMaxSections = Number(config?.shrinkParallelMaxSections ?? 4)
   const shrinkParallelMaxConcurrency = Math.max(1, Number(config?.shrinkParallelMaxConcurrency ?? 3))
-  const secVeryHotIntervalMs = Number(config?.secVeryHotIntervalMs ?? 600000)
-  const secHotIntervalMs = Number(config?.secHotIntervalMs ?? 900000)
-  const secNormalIntervalMs = Number(config?.secNormalIntervalMs ?? 1800000)
-  const secSlowIntervalMs = Number(config?.secSlowIntervalMs ?? 3600000)
+  const secVeryHotIntervalMs = Number(config?.secVeryHotIntervalMs ?? 1200000)
+  const secHotIntervalMs = Number(config?.secHotIntervalMs ?? 1800000)
+  const secNormalIntervalMs = Number(config?.secNormalIntervalMs ?? 3600000)
+  const secSlowIntervalMs = Number(config?.secSlowIntervalMs ?? 7200000)
   const secVeryHotRatePerMin = Number(config?.secVeryHotRatePerMin ?? 4)
   const secHotRatePerMin = Number(config?.secHotRatePerMin ?? 1.5)
   const secNormalRatePerMin = Number(config?.secNormalRatePerMin ?? 0.4)
   const secRetryMs = Number(config?.secRetryMs ?? 30000)
-  const secMaxChars = Number(config?.secMaxChars ?? 12000)
+  const secMaxChars = Number(config?.secMaxChars ?? 60000)
   const secTimeoutMs = Number(config?.secretaryTimeoutMs ?? config?.secTimeoutMs ?? 180000)
   const webGuardCharCaps = {
     browser_extract_text: Number(config?.browserExtractMaxChars ?? 3500),
@@ -1359,7 +1359,9 @@ export function apply(ctx, config = {}) {
     if (pendingCount >= 28 || (phaseActive && rate >= secVeryHotRatePerMin)) intervalMs = secVeryHotIntervalMs
     else if (pendingCount >= 12 || (phaseActive && rate >= secHotRatePerMin)) intervalMs = secHotIntervalMs
     else if (phaseActive || pendingCount >= 4 || rate >= secNormalRatePerMin) intervalMs = secNormalIntervalMs
-    const ready = (now - oldestPendingAt) >= intervalMs
+    const lastRunAt = Number(s.lastRunAt) || 0
+    const sinceLastRun = lastRunAt ? (now - lastRunAt) : Infinity
+    const ready = (now - oldestPendingAt) >= intervalMs && sinceLastRun >= intervalMs
     if (!ready) return
     secRunning.add(sid)
     let ok = false
