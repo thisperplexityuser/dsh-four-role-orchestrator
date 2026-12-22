@@ -40,6 +40,13 @@ assert(c.readTopic('Paths').facts.length === 1, 'moved fact missing from new top
 assert(c.deleteFact(fact.id).ok, 'deleteFact failed')
 assert(c.listNotebook().total === 1, 'deleteFact left the notebook count wrong')
 
+const root2 = path.join(root, 'moved-memory')
+c.setRoot(root2)
+assert(c.getRoot() === root2, 'setRoot did not update the memory root')
+const moved = c.addFact({ topic: 'Paths', text: 'Memory files now live in the second folder.' })
+assert(moved.ok && fs.existsSync(path.join(root2, 'notebook.json')), 'fact was not written under the new memory path')
+assert(c.listNotebook().total === 1, 'new memory path did not start with its own notebook')
+
 fs.rmSync(root, { recursive: true, force: true })
 if (failures.length) {
   console.error(JSON.stringify({ failures }, null, 2))

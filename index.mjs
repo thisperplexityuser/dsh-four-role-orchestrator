@@ -487,7 +487,8 @@ export function apply(ctx, config = {}) {
     web_search: Number(config?.webSearchMaxChars ?? 3000),
   }
   const pendingCall = new Map()
-  const memoryCore = createMemoryCore(process.env.FOUR_ROLE_MEMORY_DIR || path.join(DSH_HOME_DIR, 'tetralogy-memory'))
+  const DEFAULT_MEMORY_DIR = process.env.FOUR_ROLE_MEMORY_DIR || path.join(DSH_HOME_DIR, 'tetralogy-memory')
+  const memoryCore = createMemoryCore(DEFAULT_MEMORY_DIR)
   const EXTRA_PATH = path.join(STATE_DIR, 'tetralogy-settings.json')
   const EXTRA_PROMPT_DEFAULTS = {
     engineer: ENGINEER_PROMPT.trim(),
@@ -497,6 +498,7 @@ export function apply(ctx, config = {}) {
     secretaryReview: SECRETARY_REVIEW_PROMPT.trim(),
   }
   const EXTRA_DEFAULTS = {
+    memoryDir: DEFAULT_MEMORY_DIR,
     narratorToolOutputMaxChars: 2000,
     narratorPreviousAnswers: 4,
     narratorPreviousOverlapPercent: 30,
@@ -508,6 +510,12 @@ export function apply(ctx, config = {}) {
     reviewTimeZone: 'Asia/Tehran',
     prompts: EXTRA_PROMPT_DEFAULTS,
     scheduleTaskId: '',
+  }
+  function isValidMemoryDir(value) {
+    if (typeof value !== 'string') return false
+    const s = value.trim()
+    if (!s || s.length > 500 || s.includes('\0')) return false
+    return path.isAbsolute(s)
   }
   function normalizeExtra(input, base = EXTRA_DEFAULTS) {
     const raw = input && typeof input === 'object' ? input : {}
@@ -525,6 +533,7 @@ export function apply(ctx, config = {}) {
         : (base.prompts && base.prompts[key]) || EXTRA_PROMPT_DEFAULTS[key]
     }
     return {
+      memoryDir: isValidMemoryDir(raw.memoryDir) ? String(raw.memoryDir).trim() : (base.memoryDir || DEFAULT_MEMORY_DIR),
       narratorToolOutputMaxChars: int(raw.narratorToolOutputMaxChars, base.narratorToolOutputMaxChars, 200, 60000),
       narratorPreviousAnswers: int(raw.narratorPreviousAnswers, base.narratorPreviousAnswers, -1, 50),
       narratorPreviousOverlapPercent: int(raw.narratorPreviousOverlapPercent, base.narratorPreviousOverlapPercent, 0, 100),
@@ -539,15 +548,19 @@ export function apply(ctx, config = {}) {
     }
   }
   function loadExtra() {
+    let normalized
     try {
       const raw = JSON.parse(fs.readFileSync(EXTRA_PATH, 'utf8'))
-      return normalizeExtra(raw, EXTRA_DEFAULTS)
+      normalized = normalizeExtra(raw, EXTRA_DEFAULTS)
     } catch {
-      return normalizeExtra({}, EXTRA_DEFAULTS)
+      normalized = normalizeExtra({}, EXTRA_DEFAULTS)
     }
+    memoryCore.setRoot(normalized.memoryDir)
+    return normalized
   }
   function saveExtra(extra) {
     const normalized = normalizeExtra(extra, loadExtra())
+    memoryCore.setRoot(normalized.memoryDir)
     ensureDir()
     const tmp = EXTRA_PATH + '.tmp-' + process.pid + '-' + Date.now()
     fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2))
@@ -1043,6 +1056,9 @@ export function apply(ctx, config = {}) {
             const hasExtra = !!(body && typeof body.extra === 'object' && body.extra !== null)
             if (!hasRoles && !hasMaxSteps && !hasExtra) {
               return Response.json({ ok: false, error: 'roles, maxSteps or extra required' }, { status: 400, headers })
+            }
+            if (hasExtra && body.extra.memoryDir !== undefined && !isValidMemoryDir(body.extra.memoryDir)) {
+              return Response.json({ ok: false, error: 'memoryDir must be an absolute path' }, { status: 400, headers })
             }
             const next = normalizeRoleSettings(hasRoles ? body.roles : defaultRoleSettings(), configuredRoleSettings())
             const nextMaxSteps = hasMaxSteps ? normalizeMaxSteps(body.maxSteps, defaultMaxSteps()) : defaultMaxSteps()
