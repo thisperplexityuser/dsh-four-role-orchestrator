@@ -1136,6 +1136,51 @@ export function apply(ctx, config = {}) {
     const dr = memoryCore.listDrafts()
     return { ...extraFields, ok: true, topics: nb.topics, drafts: dr.drafts, factsTotal: nb.total, draftsTotal: dr.total }
   }
+  function secretarySnapshot(request) {
+    let sid = ''
+    try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return { ok: false, error: 'invalid sessionId' }
+    const all = memoryCore.listDrafts().drafts
+    const drafts = all
+      .filter((d) => d && d.sessionId === sid)
+      .slice()
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+    const sec = loadSec()
+    const s = sec.sessions[sid] || {}
+    const pendingPairs = (s.pairs || []).filter((p) => p && p.answer != null).length
+    const extra = loadExtra()
+    return {
+      ok: true,
+      sessionId: sid,
+      drafts,
+      pendingPairs,
+      threshold: extra.secretaryEveryPairs,
+      lastRunAt: Number(s.lastRunAt) || 0,
+      lastRunSummary: String(s.lastRunSummary || ''),
+      updatedAt: Date.now(),
+    }
+  }
+  try {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: '/api/harness-tetralogy/secretary',
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: (request) => {
+        const headers = { 'cache-control': 'no-store' }
+        try {
+          const payload = secretarySnapshot(request)
+          if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+          if (!payload.ok) return Response.json({ ok: false, error: payload.error }, { status: 400, headers })
+          return Response.json(payload, { headers })
+        } catch (error) {
+          logWarn('secretary snapshot failed: ' + String(error))
+          return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
+        }
+      },
+    }), 'harness-tetralogy: secretary snapshot route')
+  } catch (error) {
+    logWarn('secretary snapshot route failed: ' + String(error))
+  }
   try {
     ctx.effect(() => ctx.connection.fetch.register({
       path: '/api/harness-tetralogy/memory',

@@ -7,7 +7,10 @@ window.__ModuleLoader__.load({
 
     const TAB_ID = 'harness-tetralogy/narrator'
     const KIND = 'fourRoleNarrator'
+    const SECRETARY_TAB_ID = 'harness-tetralogy/secretary'
+    const SECRETARY_KIND = 'fourRoleSecretary'
     const API = '/api/harness-tetralogy/narrator'
+    const SECRETARY_API = '/api/harness-tetralogy/secretary'
     const SETTINGS_API = '/api/harness-tetralogy/settings'
     const POLL_MS = 2000
     const PHASE_LABELS = { engineer: 'Engineer', shrink: 'Shrink', idle: 'Ready' }
@@ -958,11 +961,11 @@ window.__ModuleLoader__.load({
 
     function uiButtonStyle(primary) {
       return {
-        height: '26px', padding: '0 10px', borderRadius: '6px',
-        border: '0.5px solid var(--dsw-alias-border-l3, #d9dde3)',
-        background: primary ? 'var(--dsw-alias-brand-primary, #4f6ef7)' : 'transparent',
-        color: primary ? '#fff' : 'var(--dsw-alias-label-primary, #1f2328)',
-        font: 'inherit', fontSize: '11px', fontWeight: 600, cursor: 'pointer',
+        height: '28px', padding: '0 12px', borderRadius: '8px',
+        border: '0.5px solid ' + (primary ? '#4f6ef7' : 'var(--dsw-alias-border-l3, #d9dde3)'),
+        background: primary ? 'rgba(79, 110, 247, 0.14)' : 'transparent',
+        color: primary ? '#4f6ef7' : 'var(--dsw-alias-label-primary, #1f2328)',
+        font: 'inherit', fontSize: '12px', fontWeight: 600, cursor: 'pointer',
       }
     }
     function uiInputStyle() {
@@ -1065,9 +1068,9 @@ window.__ModuleLoader__.load({
                   h('div', { style: { display: 'flex', gap: '6px' } },
                     h('button', { type: 'button', disabled: busy, onClick: () => act('saveDraft', { id: draft.id, text: isEditing ? editText : draft.text, topic: isEditing ? editTopic : draft.topic }), style: uiButtonStyle(true) }, 'Save'),
                     isEditing
-                      ? h('button', { type: 'button', disabled: busy, onClick: () => act('updateDraft', { id: draft.id, text: editText, topic: editTopic }, true), style: uiButtonStyle(false) }, 'Save edit')
+                      ? h('button', { type: 'button', disabled: busy, onClick: () => setEditing(null), style: uiButtonStyle(false) }, 'Cancel')
                       : h('button', { type: 'button', disabled: busy, onClick: () => { setEditing({ kind: 'draft', id: draft.id }); setEditText(draft.text); setEditTopic(draft.topic || 'General') }, style: uiButtonStyle(false) }, 'Edit'),
-                    h('button', { type: 'button', disabled: busy, onClick: () => act('deleteDraft', { id: draft.id }), style: uiButtonStyle(false) }, 'Delete'),
+                    isEditing ? null : h('button', { type: 'button', disabled: busy, onClick: () => act('deleteDraft', { id: draft.id }), style: uiButtonStyle(false) }, 'Delete'),
                   ),
                 )
               })),
@@ -1117,23 +1120,20 @@ window.__ModuleLoader__.load({
       )
       const roleRow = (role, label) => h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', padding: '8px 0', borderBottom: '1px solid ' + border } },
         h('div', { style: { width: '90px', fontWeight: 700, fontSize: '12px' } }, label),
-        role !== 'engineer' ? h('label', { style: { fontSize: '11px', display: 'flex', gap: '4px', alignItems: 'center' } },
-          h('input', { type: 'checkbox', checked: roles[role].enabled !== false, onChange: (e) => patchRole(role, { enabled: e.target.checked }) }), 'Enabled') : null,
+        role === 'engineer'
+          ? h('label', { title: 'Engineer is always enabled', style: { fontSize: '11px', display: 'flex', gap: '4px', alignItems: 'center', opacity: 0.5, cursor: 'not-allowed' } },
+              h('input', { type: 'checkbox', checked: true, disabled: true, style: { cursor: 'not-allowed' } }), 'Enabled')
+          : h('label', { style: { fontSize: '11px', display: 'flex', gap: '4px', alignItems: 'center' } },
+              h('input', { type: 'checkbox', checked: roles[role].enabled !== false, onChange: (e) => patchRole(role, { enabled: e.target.checked }) }), 'Enabled'),
         h('select', { value: roles[role].reasoningEffort || '', onChange: (e) => patchRole(role, { reasoningEffort: e.target.value }), style: { ...uiInputStyle(), width: '110px' } },
           ['', ...(settings.effortOptions || [])].map((opt) => h('option', { key: opt || 'inherit', value: opt }, opt || 'inherit')),
         ),
         h('input', { type: 'number', min: 0, value: roles[role].timeoutMs || 0, onChange: (e) => patchRole(role, { timeoutMs: Number(e.target.value) }), style: { ...uiInputStyle(), width: '110px' }, title: 'Timeout ms' }),
       )
       return h('div', { style: { height: '100%', overflowY: 'auto', padding: '18px 22px', color: primary } },
-        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' } },
-          h('div', { style: { fontSize: '16px', fontWeight: 700 } }, 'Role Tetralogy'),
-          h('div', { style: { display: 'flex', gap: '6px' } },
-            h('button', { type: 'button', onClick: save, disabled: saving, style: uiButtonStyle(true) }, saving ? 'Saving…' : 'Save'),
-            h('button', { type: 'button', onClick: createTask, disabled: saving, style: uiButtonStyle(false) }, 'Create memory review task'),
-          ),
-        ),
-        error ? h('div', { style: { fontSize: '11px', color: '#d9534f', marginBottom: '8px' } }, error) : null,
-        message ? h('div', { style: { fontSize: '11px', color: '#2e8b57', marginBottom: '8px' } }, message) : null,
+        h('div', { style: { fontSize: '16px', fontWeight: 700, marginBottom: '12px' } }, 'Role Tetralogy'),
+        error ? h('div', { style: { fontSize: '12px', color: '#d9534f', marginBottom: '10px' } }, error) : null,
+        message ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', width: 'fit-content', padding: '9px 14px', borderRadius: '999px', background: 'rgba(34, 197, 94, 0.14)', border: '1px solid rgba(34, 197, 94, 0.38)', color: '#2e9e66', fontSize: '13px', fontWeight: 700, marginBottom: '14px', boxShadow: '0 1px 4px rgba(34,197,94,0.12)' } }, '✓ ' + message) : null,
         h('div', { style: { fontSize: '12px', fontWeight: 700, marginTop: '8px' } }, 'Memory storage'),
         h('div', { style: { marginTop: '6px', maxWidth: '560px' } },
           field('Memory files path (absolute)', h('input', { value: extra.memoryDir || '', onChange: (e) => patchExtra({ memoryDir: e.target.value }), placeholder: 'D:\\DSH\\home\\tetralogy-memory', style: uiInputStyle() })),
@@ -1164,13 +1164,169 @@ window.__ModuleLoader__.load({
         promptBox('narrator', 'Narrator system prompt', 5),
         promptBox('secretaryExtract', 'Secretary extraction prompt', 6),
         promptBox('secretaryReview', 'Secretary review automation prompt', 6),
+        h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '8px', marginTop: '24px', paddingTop: '16px', borderTop: '1px solid ' + border } },
+          h('button', { type: 'button', onClick: createTask, disabled: saving, style: uiButtonStyle(false) }, 'Create memory review task'),
+          h('button', { type: 'button', onClick: save, disabled: saving, style: uiButtonStyle(false) }, saving ? 'Saving…' : 'Save'),
+        ),
       )
     }
 
+    function SecretaryTabTitle() {
+      return h('span', { 'data-four-role-secretary-title': '' }, 'Secretary')
+    }
+
+    function SecretaryPanel(props) {
+      const sessionId = props && props.sessionId
+      const checkFourRole = props && props.checkFourRole
+      const subscribeFourRole = props && props.subscribeFourRole
+      const useTabInfo = props && props.useTabInfo
+      let tabInfo = null
+      try { if (typeof useTabInfo === 'function') tabInfo = useTabInfo() } catch {}
+      const visible = tabInfo ? !!(tabInfo.sidebar && tabInfo.sidebar.expanded && tabInfo.tab && tabInfo.tab.visible) : true
+      const [data, setData] = React.useState(null)
+      const [fourRole, setFourRole] = React.useState(() => !!(checkFourRole && sessionId && checkFourRole(sessionId)))
+      const [error, setError] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [editingId, setEditingId] = React.useState(null)
+      const [editText, setEditText] = React.useState('')
+      const [editTopic, setEditTopic] = React.useState('')
+
+      React.useEffect(() => {
+        const update = () => {
+          if (sessionId && typeof checkFourRole === 'function') setFourRole(!!checkFourRole(sessionId))
+          else setFourRole(false)
+        }
+        update()
+        let off = null
+        try { if (typeof subscribeFourRole === 'function') off = subscribeFourRole(update) } catch {}
+        return () => { try { if (typeof off === 'function') off() } catch {} }
+      }, [sessionId, checkFourRole, subscribeFourRole])
+
+      const load = React.useCallback(async () => {
+        if (!sessionId) return
+        try {
+          const res = await fetch(SECRETARY_API + '?sessionId=' + encodeURIComponent(sessionId), { credentials: 'same-origin', cache: 'no-store' })
+          const json = await res.json()
+          if (!res.ok || json.ok === false) throw new Error(json.error || ('HTTP ' + res.status))
+          setData(json)
+          setError('')
+        } catch (e) { setError(String(e.message || e)) }
+      }, [sessionId])
+
+      React.useEffect(() => {
+        if (!sessionId || !visible) return
+        void load()
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          void load()
+        }, POLL_MS)
+        return () => clearInterval(timer)
+      }, [sessionId, visible, load])
+
+      async function act(action, payload) {
+        setBusy(true)
+        try {
+          await memoryRequest('POST', { action, ...payload })
+          setEditingId(null)
+          setError('')
+          await load()
+        } catch (e) { setError(String(e.message || e)) } finally { setBusy(false) }
+      }
+
+      const border = 'var(--dsw-alias-border-l4, rgba(128,128,128,0.22))'
+      const muted = 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.85))'
+      const primary = 'var(--dsw-alias-label-primary, inherit)'
+      const font = "'IRANYekan', 'Segoe UI', Tahoma, sans-serif"
+      const drafts = (data && Array.isArray(data.drafts)) ? data.drafts : []
+      const status = data ? ('Drafts: ' + drafts.length + ' · Next wake: ' + Number(data.pendingPairs || 0) + ' / ' + Number(data.threshold || 20) + ' pairs') : 'Loading…'
+
+      return h('div', {
+        dir: 'rtl', 'data-four-role-secretary-panel': '',
+        style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', direction: 'rtl', textAlign: 'right', color: primary, fontFamily: font, position: 'relative' },
+      },
+        h('div', { style: { padding: '10px 14px 9px', borderBottom: '0.5px solid ' + border, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px', flex: '0 0 auto' } },
+          h('div', { style: { fontSize: '13px', fontWeight: 700 } }, 'Secretary reports'),
+          h('span', { style: { fontSize: '11px', color: error ? '#d9534f' : muted } }, error ? 'Disconnected' : 'Live'),
+        ),
+        h('div', { style: { padding: '6px 14px', borderBottom: '0.5px solid ' + border, fontSize: '11px', color: muted, lineHeight: 1.7, flex: '0 0 auto' } }, status),
+        error ? h('div', { style: { padding: '7px 14px', fontSize: '11px', color: '#d9534f', flex: '0 0 auto' } }, error) : null,
+        h('div', { style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 16px 24px', display: 'flex', flexDirection: 'column', fontFamily: font } },
+          !fourRole
+            ? h('div', { style: { color: muted, fontSize: '13px', lineHeight: 1.8, marginTop: '12px' } }, 'This panel is for Harness Tetralogy sessions.')
+            : drafts.length === 0
+              ? h('div', { style: { color: muted, fontSize: '13px', lineHeight: 1.8, marginTop: '12px' } }, 'No pending secretary drafts for this session.')
+              : drafts.map((draft, index) => {
+                  const isEditing = editingId === draft.id
+                  return h('div', { key: draft.id || String(index), 'data-four-role-secretary-item': '', style: { padding: '10px 0 14px', borderTop: '1px solid ' + border, marginTop: index === 0 ? '10px' : '0' } },
+                    h('div', { style: { display: 'flex', alignItems: 'baseline', gap: '8px', marginBottom: '5px', fontSize: '11px', color: muted } },
+                      h('span', null, formatIranStamp(draft.createdAt || Date.now())),
+                      h('span', { style: { padding: '1px 7px', borderRadius: '999px', border: '0.5px solid ' + border, fontSize: '10px' } }, draft.topic || 'General'),
+                    ),
+                    isEditing
+                      ? h(React.Fragment, null,
+                          h('input', { value: editTopic, onChange: (e) => setEditTopic(e.target.value), placeholder: 'Topic', style: { ...uiInputStyle(), marginBottom: '6px' } }),
+                          h('textarea', { value: editText, onChange: (e) => setEditText(e.target.value), rows: 4, style: { ...uiInputStyle(), resize: 'vertical', marginBottom: '6px', fontFamily: font } }),
+                        )
+                      : h('p', { style: { margin: 0, fontSize: '13px', lineHeight: 1.9, unicodeBidi: 'plaintext', whiteSpace: 'pre-wrap', marginBottom: '6px' } }, draft.text || ''),
+                    h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                      h('button', { type: 'button', disabled: busy, 'data-four-role-secretary-save': '', onClick: () => act('saveDraft', { id: draft.id, text: isEditing ? editText : draft.text, topic: isEditing ? editTopic : (draft.topic || 'General') }), style: uiButtonStyle(true) }, 'Save'),
+                      isEditing
+                        ? h('button', { type: 'button', disabled: busy, onClick: () => { setEditingId(null); setEditText(''); setEditTopic('') }, style: uiButtonStyle(false) }, 'Cancel')
+                        : h('button', { type: 'button', disabled: busy, onClick: () => { setEditingId(draft.id); setEditText(draft.text || ''); setEditTopic(draft.topic || 'General') }, style: uiButtonStyle(false) }, 'Edit'),
+                      isEditing ? null : h('button', { type: 'button', disabled: busy, onClick: () => act('deleteDraft', { id: draft.id }), style: uiButtonStyle(false) }, 'Delete'),
+                    ),
+                  )
+                }),
+        ),
+      )
+    }
+
+    function SecretaryToggle(props) {
+      const sessionId = props && props.sessionId
+      const openSecretary = props && props.openSecretary
+      const checkFourRole = props && props.checkFourRole
+      const subscribeFourRole = props && props.subscribeFourRole
+      const [visible, setVisible] = React.useState(() => !!(checkFourRole && sessionId && checkFourRole(sessionId)))
+      React.useEffect(() => {
+        const update = () => {
+          if (sessionId && typeof checkFourRole === 'function') setVisible(!!checkFourRole(sessionId))
+          else setVisible(false)
+        }
+        update()
+        let off = null
+        try { if (typeof subscribeFourRole === 'function') off = subscribeFourRole(update) } catch {}
+        return () => { try { if (typeof off === 'function') off() } catch {} }
+      }, [sessionId, checkFourRole, subscribeFourRole])
+      if (!visible) return null
+      return h('button', {
+        type: 'button', 'data-four-role-secretary-toggle': '', title: 'Show secretary drafts', 'aria-label': 'Show secretary drafts',
+        onClick: () => { if (typeof openSecretary === 'function') openSecretary() },
+        style: { height: '28px', padding: '0 8px', margin: '0 2px', borderRadius: '6px', border: '0.5px solid var(--dsw-alias-border-l4, rgba(128,128,128,0.3))', background: 'transparent', color: 'inherit', font: 'inherit', fontSize: '12px', cursor: 'pointer', flex: '0 0 auto' },
+      }, 'Secretary')
+    }
+
+    const SafeSecretaryPanel = safe(SecretaryPanel)
+    const SafeSecretaryTabTitle = safe(SecretaryTabTitle)
+    const SafeSecretaryToggle = safe(SecretaryToggle)
+
     const SafeMemoryPanel = safe(MemoryPanel)
     const SafeRolePanel = safe(RolePanel)
-    function MemoryNavIcon(owner) { return h('span', { style: { fontSize: ((owner && owner.size) || 16) + 'px', fontWeight: 700, lineHeight: 1 } }, 'M') }
-    function RoleNavIcon(owner) { return h('span', { style: { fontSize: ((owner && owner.size) || 16) + 'px', fontWeight: 700, lineHeight: 1 } }, 'R') }
+    function MemoryNavIcon(owner) {
+      const size = (owner && owner.size) || 16
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', style: { display: 'block' } },
+        h('path', { d: 'M12 7v14' }),
+        h('path', { d: 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z' }),
+      )
+    }
+    function RoleNavIcon(owner) {
+      const size = (owner && owner.size) || 16
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', style: { display: 'block' } },
+        h('path', { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' }),
+        h('circle', { cx: 9, cy: 7, r: 4 }),
+        h('path', { d: 'M22 21v-2a4 4 0 0 0-3-3.87' }),
+        h('path', { d: 'M16 3.13a4 4 0 0 1 0 7.75' }),
+      )
+    }
     const SafeMemoryNavIcon = safe(MemoryNavIcon)
     const SafeRoleNavIcon = safe(RoleNavIcon)
 
@@ -1264,6 +1420,56 @@ window.__ModuleLoader__.load({
           }),
         }, SafeNarratorToggle)),
         'harness-tetralogy: Snitch header toggle',
+      )
+
+      ctx.effect(
+        () => ctx.sidebarRightTabs.register({
+          id: SECRETARY_TAB_ID,
+          kind: SECRETARY_KIND,
+          title: () => 'Secretary',
+          keepMounted: true,
+        }),
+        'harness-tetralogy: Secretary tab type',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab',
+          key: SECRETARY_TAB_ID,
+          inject: () => ({ checkFourRole: isFourRoleSession, subscribeFourRole: subscribeFourRole }),
+        }, SafeSecretaryPanel)),
+        'harness-tetralogy: Secretary tab body',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: SECRETARY_TAB_ID,
+        }, SafeSecretaryTabTitle)),
+        'harness-tetralogy: Secretary tab title',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities',
+          id: 'four-role-secretary-toggle',
+          order: -3,
+          inject: () => ({
+            checkFourRole: isFourRoleSession,
+            subscribeFourRole: subscribeFourRole,
+            openSecretary: () => {
+              try {
+                const sr = ctx.sidebarRight
+                if (!sr) return
+                if (sr.isExpanded() && sr.active && sr.active() && sr.active().kind === SECRETARY_KIND) {
+                  sr.toggleExpanded()
+                } else {
+                  sr.openTab(SECRETARY_KIND)
+                }
+              } catch (error) {
+                try { console.warn('harness-tetralogy Secretary toggle failed', error) } catch {}
+              }
+            },
+          }),
+        }, SafeSecretaryToggle)),
+        'harness-tetralogy: Secretary header toggle',
       )
 
       ctx.effect(

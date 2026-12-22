@@ -17,11 +17,12 @@ const mod = await import(new URL('../index.mjs?secretary-cadence=' + Date.now(),
 const handlers = new Map()
 const agents = new Map()
 const activations = []
+const routes = []
 const ctx = {
   logger: { warn() {}, info() {} },
   on(event, fn) { handlers.set(event, fn) },
   effect(fn) { try { fn() } catch {} },
-  connection: { fetch: { register() { return () => {} } } },
+  connection: { fetch: { register(route) { routes.push(route); return () => {} } } },
   agents: { get(id) { return agents.get(id) || null } },
   subagents: {
     async startActivation(opts) {
@@ -95,6 +96,15 @@ assert(after.lastRunAt > 0, 'lastRunAt was not updated')
 const mem = JSON.parse(fs.readFileSync(path.join(memoryRoot, 'drafts.json'), 'utf8'))
 assert(Array.isArray(mem.drafts) && mem.drafts.length === 1, 'secretary result did not become a pending draft')
 assert(mem.drafts[0].text === 'The user prefers short answers.', 'wrong draft text')
+const secRoute = routes.find((r) => r.path === '/api/harness-tetralogy/secretary')
+assert(!!secRoute, 'secretary snapshot route missing')
+if (secRoute) {
+  const res = await secRoute.fetch({ url: 'http://local/api/harness-tetralogy/secretary?sessionId=' + sid, method: 'GET' })
+  const snap = await res.json()
+  assert(snap.ok && snap.drafts.length === 1, 'session secretary snapshot did not return its draft')
+  assert(typeof snap.drafts[0].createdAt === 'number' && snap.drafts[0].createdAt > 0, 'secretary draft has no timestamp')
+  assert(snap.threshold === 20, 'secretary snapshot threshold is wrong')
+}
 
 // With empty queue, no second wake.
 tick()

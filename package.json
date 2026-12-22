@@ -1,6 +1,6 @@
 {
   "name": "harness-tetralogy",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Harness Tetralogy — engineer, Clinical Shrink, Snitch narrator, and memory curator secretary with a self-owned read-only notebook.",
   "type": "module",
   "main": "./index.mjs",
