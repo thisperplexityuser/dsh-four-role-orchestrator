@@ -4,6 +4,7 @@ import path from 'node:path'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-home-'))
 process.env.HOME = root
+process.env.USERPROFILE = root
 delete process.env.FOUR_ROLE_STATE_DIR
 delete process.env.DSH_HOME
 

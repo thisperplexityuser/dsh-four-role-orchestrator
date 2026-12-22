@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
+import { createMemoryCore } from './lib/memory-core.mjs'
 
 export const name = 'harness-tetralogy'
 export const inject = ['agents', 'subagents', 'approval', 'llm', 'connection']
@@ -10,9 +11,7 @@ const DSH_HOME_DIR = process.env.DSH_HOME && process.env.DSH_HOME.trim() ? proce
 const STATE_DIR = process.env.FOUR_ROLE_STATE_DIR || path.join(DSH_HOME_DIR, 'four-role-state')
 const SCHEMA_VERSION = 2
 const MAIN_PRESET = 'four-role-main'
-const MEMORY_WRITE_TOOLS = ['memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan']
-const MEMORY_READ_TOOLS = ['memory_search', 'memory_snapshot', 'memory_health', 'memory_source']
-const SECRETARY_TOOLS = [...MEMORY_READ_TOOLS, ...MEMORY_WRITE_TOOLS]
+const SECRETARY_TOOLS = ['memory_search', 'memory_read_topic']
 
 function readPrompt(name) {
   try {
@@ -24,6 +23,9 @@ function readPrompt(name) {
 
 const ENGINEER_PROMPT = readPrompt('engineer.txt')
 const SHRINK_PROMPT = readPrompt('shrink.txt')
+const NARRATOR_PROMPT = readPrompt('narrator.txt')
+const SECRETARY_EXTRACT_PROMPT = readPrompt('secretary.txt')
+const SECRETARY_REVIEW_PROMPT = readPrompt('secretary-review.txt')
 
 function ensureDir() { fs.mkdirSync(STATE_DIR, { recursive: true }) }
 function statePath(sid) { return path.join(STATE_DIR, sid + '.json') }
@@ -239,41 +241,61 @@ function syntheticStream(text) {
   })()
 }
 
-function digestText(st, maxChars) {
+function buildNarratorDigest(st, extra) {
   const d = st.digest || defaultDigest()
   const now = Date.now()
+  const toolCap = Math.max(200, Number(extra && extra.narratorToolOutputMaxChars) || 2000)
   const head = [
-    `وظیفه: ${trunc(st.originalPrompt, 400)}`,
+    'وظیفه: پرامپت کاربر در بخش [پرامت کاربر] آمده است.',
+    st.steers && st.steers.length ? 'پیام‌های میان‌راهی کاربر:\n' + st.steers.map((x) => '- ' + trunc(x.text || '', 2000)).join('\n') : '',
     `بازه سپری‌شده: ${Math.round((now - st.startedAt) / 1000)} ثانیه؛ گام‌ها: ${d.stepCount}؛ مصرف توکن: ${d.tokens}`,
     d.loopFlag ? 'هشدار: تکرار/لوپ تشخیص داده شد.' : '',
     st.capHit ? `هشدار: سقف خورد (${JSON.stringify(st.capHit)}).` : '',
   ].filter(Boolean).join('\n')
-  const lines = d.steps.slice(-15).map((e) => {
-    return [
-      `#${e.n}`,
-      `${e.tool}`,
-      trunc(e.args, 140),
-      e.ok ? 'موفق' : 'خطا',
-      e.ms != null ? `${e.ms}ms` : '',
-      trunc(e.out, 180),
-      e.tokens ? `${e.tokens}tok` : '',
-    ].filter(Boolean).join(' | ')
-  })
-  const logLines = (d.logs || []).slice(-24).map((l) => {
+  const allLogs = Array.isArray(d.logs) ? d.logs : []
+  const freshMarker = Number(d.lastNarratorLogCount) || 0
+  const freshLogs = allLogs.filter((l) => (Number(l.n) || 0) > freshMarker)
+  const chosen = freshLogs.length ? freshLogs.slice(-60) : allLogs.slice(-24)
+  const logLines = chosen.map((l) => {
     const tag = l.kind === 'think' ? 'فکر' : l.kind === 'text' ? 'متن' : 'ابزار'
     const name = l.tool ? ' ' + l.tool : ''
-    const body = l.kind === 'tool'
-      ? [trunc(l.args, 180), l.ok === false ? 'خطا' : (l.ok === true ? 'موفق' : ''), trunc(l.out, 220)].filter(Boolean).join(' | ')
-      : trunc(l.text || '', 500)
-    return trunc(`[${l.n}] ${tag}${name}: ${body}`, 780)
-  })
-  const hist = (d.narratorHistory || []).slice(-3).join('\n')
-  let out = head
-  if (logLines.length) out += '\n--- خطوط اخیر نمایش‌داده‌شده به کاربر ---\n' + logLines.join('\n')
-  if (lines.length) out += '\n--- گام‌های اخیر ---\n' + lines.join('\n')
-  if (hist) out += '\n--- خطوط اخیر راوی ---\n' + hist
+    if (l.kind === 'tool') {
+      const outChars = Number(l.outChars || 0)
+      const rawOut = String(l.out || '')
+      const cap = Math.max(80, Math.min(toolCap, Math.floor(toolCap / 2)))
+      const out = (outChars > toolCap || rawOut.length > toolCap)
+        ? `[خروجی بزرگ حذف شد: ${l.tool || '?'} — ${outChars || rawOut.length} کاراکتر]`
+        : trunc(rawOut, cap)
+      const body = [trunc(l.args, 300), l.ok === false ? 'خطا' : (l.ok === true ? 'موفق' : ''), out].filter(Boolean).join(' | ')
+      return trunc(`[${l.n}] ${tag}${name}: ${body}`, Math.max(1200, toolCap + 500))
+    }
+    return trunc(`[${l.n}] ${tag}${name}: ${trunc(l.text || '', 1400)}`, 1800)
+  }).join('\n')
+  const fresh = [
+    logLines ? '--- برش تازه‌ی مهندس (افکار، ابزارها، خروجی‌ها) ---\n' + logLines : '--- برش تازه‌ی مهندس ---\n(در این بازه رخداد تازه‌ای نیست.)',
+  ].join('\n')
+
+  const previousCount = extra && Number.isFinite(Number(extra.narratorPreviousAnswers)) ? Number(extra.narratorPreviousAnswers) : 4
+  const history = Array.isArray(d.narratorHistory) ? d.narratorHistory : []
+  const prevAnswers = previousCount < 0 ? history : history.slice(-Math.max(0, previousCount))
+  const overlapPct = Math.max(0, Math.min(100, Number(extra && extra.narratorPreviousOverlapPercent) || 0))
+  const overlapFixed = Math.max(0, Number(extra && extra.narratorPreviousOverlapChars) || 0)
+  const prevSlice = String(d.lastSlice || '')
+  const overlapLen = overlapFixed > 0 ? overlapFixed : Math.floor(prevSlice.length * overlapPct / 100)
+  const overlap = overlapLen > 0 && prevSlice ? prevSlice.slice(-overlapLen) : ''
+  const parts = [head]
+  if (overlap) parts.push('--- هم‌پوشانی با برش قبلی (برای پیوستگی) ---\n' + overlap)
+  parts.push(fresh)
+  if (prevAnswers.length) parts.push('--- پاسخ‌های قبلی خودت ---\n' + prevAnswers.map((x, i) => `[${i + 1}] ${trunc(x, 1400)}`).join('\n'))
+  const maxChars = Math.max(1000, Number(extra && extra.narratorDigestChars) || 12000)
+  let out = parts.join('\n\n')
   if (out.length > maxChars) out = out.slice(0, maxChars)
-  return out
+  return { text: out, fresh }
+}
+
+function digestText(st, maxChars, extra) {
+  const built = buildNarratorDigest(st, extra || { narratorToolOutputMaxChars: 2000, narratorDigestChars: maxChars })
+  return maxChars ? trunc(built.text, maxChars) : built.text
 }
 
 
@@ -465,6 +487,95 @@ export function apply(ctx, config = {}) {
     web_search: Number(config?.webSearchMaxChars ?? 3000),
   }
   const pendingCall = new Map()
+  const memoryCore = createMemoryCore(process.env.FOUR_ROLE_MEMORY_DIR || path.join(DSH_HOME_DIR, 'tetralogy-memory'))
+  const EXTRA_PATH = path.join(STATE_DIR, 'tetralogy-settings.json')
+  const EXTRA_PROMPT_DEFAULTS = {
+    engineer: ENGINEER_PROMPT.trim(),
+    shrink: SHRINK_PROMPT.trim(),
+    narrator: NARRATOR_PROMPT.trim(),
+    secretaryExtract: SECRETARY_EXTRACT_PROMPT.trim(),
+    secretaryReview: SECRETARY_REVIEW_PROMPT.trim(),
+  }
+  const EXTRA_DEFAULTS = {
+    narratorToolOutputMaxChars: 2000,
+    narratorPreviousAnswers: 4,
+    narratorPreviousOverlapPercent: 30,
+    narratorPreviousOverlapChars: 0,
+    narratorUserPromptMaxChars: 12000,
+    narratorDigestChars: digestChars,
+    secretaryEveryPairs: 20,
+    reviewTime: '23:30:00',
+    reviewTimeZone: 'Asia/Tehran',
+    prompts: EXTRA_PROMPT_DEFAULTS,
+    scheduleTaskId: '',
+  }
+  function normalizeExtra(input, base = EXTRA_DEFAULTS) {
+    const raw = input && typeof input === 'object' ? input : {}
+    const int = (value, fallback, min, max) => {
+      const n = Number(value)
+      if (!Number.isFinite(n)) return fallback
+      return Math.max(min, Math.min(max, Math.round(n)))
+    }
+    const promptsIn = raw.prompts && typeof raw.prompts === 'object' ? raw.prompts : {}
+    const prompts = {}
+    for (const key of Object.keys(EXTRA_PROMPT_DEFAULTS)) {
+      const candidate = promptsIn[key]
+      prompts[key] = typeof candidate === 'string' && candidate.trim()
+        ? candidate.trim()
+        : (base.prompts && base.prompts[key]) || EXTRA_PROMPT_DEFAULTS[key]
+    }
+    return {
+      narratorToolOutputMaxChars: int(raw.narratorToolOutputMaxChars, base.narratorToolOutputMaxChars, 200, 60000),
+      narratorPreviousAnswers: int(raw.narratorPreviousAnswers, base.narratorPreviousAnswers, -1, 50),
+      narratorPreviousOverlapPercent: int(raw.narratorPreviousOverlapPercent, base.narratorPreviousOverlapPercent, 0, 100),
+      narratorPreviousOverlapChars: int(raw.narratorPreviousOverlapChars, base.narratorPreviousOverlapChars, 0, 200000),
+      narratorUserPromptMaxChars: int(raw.narratorUserPromptMaxChars, base.narratorUserPromptMaxChars, 500, 100000),
+      narratorDigestChars: int(raw.narratorDigestChars, base.narratorDigestChars, 1000, 200000),
+      secretaryEveryPairs: int(raw.secretaryEveryPairs, base.secretaryEveryPairs, 1, 200),
+      reviewTime: /^\d{2}:\d{2}:\d{2}$/.test(String(raw.reviewTime || '')) ? String(raw.reviewTime) : base.reviewTime,
+      reviewTimeZone: String(raw.reviewTimeZone || base.reviewTimeZone).trim() || 'Asia/Tehran',
+      prompts,
+      scheduleTaskId: typeof raw.scheduleTaskId === 'string' ? raw.scheduleTaskId : (base.scheduleTaskId || ''),
+    }
+  }
+  function loadExtra() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(EXTRA_PATH, 'utf8'))
+      return normalizeExtra(raw, EXTRA_DEFAULTS)
+    } catch {
+      return normalizeExtra({}, EXTRA_DEFAULTS)
+    }
+  }
+  function saveExtra(extra) {
+    const normalized = normalizeExtra(extra, loadExtra())
+    ensureDir()
+    const tmp = EXTRA_PATH + '.tmp-' + process.pid + '-' + Date.now()
+    fs.writeFileSync(tmp, JSON.stringify(normalized, null, 2))
+    fs.renameSync(tmp, EXTRA_PATH)
+    return normalized
+  }
+  function promptFor(key) {
+    const extra = loadExtra()
+    return (extra.prompts && extra.prompts[key]) || EXTRA_PROMPT_DEFAULTS[key] || ''
+  }
+  const memoryToolDisposers = []
+  for (const tool of memoryCore.tools) {
+    try {
+      const dispose = ctx.tools.register(tool)
+      if (typeof dispose === 'function') memoryToolDisposers.push(dispose)
+    } catch (error) {
+      logWarn('memory tool register failed (' + tool.name + '): ' + String(error))
+    }
+  }
+
+  let scheduleService = null
+  try {
+    ctx.inject?.(['schedule'], (scoped) => {
+      scheduleService = scoped && scoped.schedule ? scoped.schedule : scheduleService
+    })
+  } catch (error) {
+    logWarn('schedule service inject failed: ' + String(error))
+  }
 
   const isMain = (agent) => !!(agent && agent.session && agent.session.header && agent.session.header.agentPreset === MAIN_PRESET)
 
@@ -836,6 +947,41 @@ export function apply(ctx, config = {}) {
     logWarn('narrator snapshot route failed: ' + String(error))
   }
 
+  async function createReviewTask() {
+    const extra = loadExtra()
+    const svc = scheduleService || (typeof ctx.get === 'function' ? ctx.get('schedule') : null)
+    if (!svc || typeof svc.create !== 'function') {
+      return { ok: false, error: 'schedule service is not available in this profile' }
+    }
+    const prompt = promptFor('secretaryReview') + '\n\n' + memoryCore.memoryHint
+    const timing = { kind: 'daily', daily: { time: extra.reviewTime, time_zone: extra.reviewTimeZone } }
+    const target = { kind: 'new_once', create: { agentPreset: 'secretary' } }
+    if (extra.scheduleTaskId) {
+      try {
+        const res = await (svc.edit || svc.update)?.({ id: extra.scheduleTaskId, prompt, timing, status: 'paused' })
+        if (res && (res.ok === true || res.value || res.id)) {
+          return { ok: true, taskId: extra.scheduleTaskId, updated: true, paused: true }
+        }
+      } catch (error) { logWarn('review task update failed: ' + String(error)) }
+    }
+    let created
+    try {
+      created = await svc.create({ title: 'Memory Tetralogy review', prompt, timing, target })
+    } catch (error) {
+      return { ok: false, error: 'schedule create failed: ' + String(error) }
+    }
+    if (created && created.ok === false) return { ok: false, error: String(created.error?.message || created.error || 'schedule create failed') }
+    const task = (created && (created.value || created.task)) || created || {}
+    if (!task.id) return { ok: false, error: 'schedule create returned no task id' }
+    let paused = false
+    try {
+      const res = await (svc.edit || svc.update)?.({ id: task.id, expectedUpdatedAt: task.updatedAt, status: 'paused' })
+      paused = !!(res && (res.ok === true || res.value))
+    } catch (error) { logWarn('review task pause failed: ' + String(error)) }
+    saveExtra({ ...loadExtra(), scheduleTaskId: task.id })
+    return { ok: true, taskId: task.id, created: true, paused, ...(paused ? {} : { warning: 'Task created active; pause it from Automation Tasks.' }) }
+  }
+
   function settingsSnapshot(request) {
     let sid = ''
     try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
@@ -847,6 +993,7 @@ export function apply(ctx, config = {}) {
         maxSteps: defaultMaxSteps(),
         maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
         effortOptions: EFFORT_OPTIONS,
+        extra: loadExtra(),
         updatedAt: Date.now(),
       }
     }
@@ -863,6 +1010,7 @@ export function apply(ctx, config = {}) {
       maxSteps: effectiveMaxSteps(st),
       maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
       effortOptions: EFFORT_OPTIONS,
+      extra: loadExtra(),
       updatedAt: Date.now(),
     }
   }
@@ -885,15 +1033,21 @@ export function apply(ctx, config = {}) {
           let body = null
           try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
           const sid = String(body && body.sessionId || '')
+          if (body && body.action === 'createReviewTask') {
+            const result = await createReviewTask()
+            return Response.json({ ...result, extra: loadExtra() }, { status: result.ok ? 200 : 400, headers })
+          }
           if (!sid) {
             const hasRoles = !!(body && typeof body.roles === 'object' && body.roles !== null)
             const hasMaxSteps = !!(body && body.maxSteps !== undefined)
-            if (!hasRoles && !hasMaxSteps) {
-              return Response.json({ ok: false, error: 'roles or maxSteps required' }, { status: 400, headers })
+            const hasExtra = !!(body && typeof body.extra === 'object' && body.extra !== null)
+            if (!hasRoles && !hasMaxSteps && !hasExtra) {
+              return Response.json({ ok: false, error: 'roles, maxSteps or extra required' }, { status: 400, headers })
             }
             const next = normalizeRoleSettings(hasRoles ? body.roles : defaultRoleSettings(), configuredRoleSettings())
             const nextMaxSteps = hasMaxSteps ? normalizeMaxSteps(body.maxSteps, defaultMaxSteps()) : defaultMaxSteps()
             saveStoredRoleDefaults(next, nextMaxSteps)
+            if (hasExtra) saveExtra({ ...loadExtra(), ...body.extra, prompts: { ...(loadExtra().prompts || {}), ...(body.extra.prompts || {}) } })
             return Response.json({
               ok: true,
               scope: 'global',
@@ -901,6 +1055,7 @@ export function apply(ctx, config = {}) {
               maxSteps: defaultMaxSteps(),
               maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
               effortOptions: EFFORT_OPTIONS,
+              extra: loadExtra(),
               updatedAt: Date.now(),
             }, { headers })
           }
@@ -947,6 +1102,7 @@ export function apply(ctx, config = {}) {
             maxSteps: effectiveMaxSteps(cur),
             maxStepsLimits: { min: MAX_STEPS_MIN, max: MAX_STEPS_MAX },
             effortOptions: EFFORT_OPTIONS,
+            extra: loadExtra(),
             updatedAt: Date.now(),
           }, { headers })
         } catch (error) {
@@ -957,6 +1113,49 @@ export function apply(ctx, config = {}) {
     }), 'harness-tetralogy: role settings route')
   } catch (error) {
     logWarn('role settings route failed: ' + String(error))
+  }
+
+  function memoryState(extraFields = {}) {
+    const nb = memoryCore.listNotebook()
+    const dr = memoryCore.listDrafts()
+    return { ...extraFields, ok: true, topics: nb.topics, drafts: dr.drafts, factsTotal: nb.total, draftsTotal: dr.total }
+  }
+  try {
+    ctx.effect(() => ctx.connection.fetch.register({
+      path: '/api/harness-tetralogy/memory',
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const headers = { 'cache-control': 'no-store' }
+        try {
+          if (request.method === 'GET' || request.method === 'HEAD') {
+            if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+            return Response.json(memoryState({ extra: loadExtra() }), { headers })
+          }
+          if (request.method !== 'POST') return Response.json({ ok: false, error: 'method not allowed' }, { status: 405, headers })
+          let body = null
+          try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
+          const action = String(body && body.action || '')
+          let result
+          switch (action) {
+            case 'updateFact': result = memoryCore.updateFact(String(body.id || ''), { text: body.text, topic: body.topic }); break
+            case 'deleteFact': result = memoryCore.deleteFact(String(body.id || '')); break
+            case 'saveDraft': result = memoryCore.saveDraft(String(body.id || ''), { text: body.text, topic: body.topic }); break
+            case 'updateDraft': result = memoryCore.updateDraft(String(body.id || ''), { text: body.text, topic: body.topic }); break
+            case 'deleteDraft': result = memoryCore.deleteDraft(String(body.id || '')); break
+            case 'createReviewTask': result = await createReviewTask(); break
+            default: return Response.json({ ok: false, error: 'unknown action' }, { status: 400, headers })
+          }
+          const payload = memoryState({ ...result, action, extra: loadExtra() })
+          return Response.json(payload, { status: result && result.ok ? 200 : 400, headers })
+        } catch (error) {
+          logWarn('memory route failed: ' + String(error))
+          return Response.json({ ok: false, error: 'internal' }, { status: 500, headers })
+        }
+      },
+    }), 'harness-tetralogy: memory ui route')
+  } catch (error) {
+    logWarn('memory ui route failed: ' + String(error))
   }
 
   // Boot recovery: an interrupted task never resumes by itself.
@@ -989,14 +1188,14 @@ export function apply(ctx, config = {}) {
         name: 'harness-tetralogy-persona',
         order: 10,
         complete: true,
-        text: ENGINEER_PROMPT,
+        text: promptFor('engineer') + '\n\n' + memoryCore.memoryHint,
       })
     } else if (phase === 'shrink') {
       rec.promptDispose = agent.ctx.systemPrompt.section({
         name: 'harness-tetralogy-persona',
         order: 10,
         complete: true,
-        text: SHRINK_PROMPT,
+        text: promptFor('shrink'),
       })
       try {
         rec.restrictDispose = agent.ctx.tools.restrict({ allow: [] })
@@ -1139,10 +1338,6 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/created', async ({ agent, source }) => {
     try {
       const preset = agent && agent.session && agent.session.header && agent.session.header.agentPreset
-      if (preset !== 'secretary') {
-        const dispose = agent.ctx.tools.restrict({ deny: MEMORY_WRITE_TOOLS })
-        memoryWriterDisposers.set(agent.id, dispose)
-      }
       const roleDispose = restrictRoleTools(agent, preset)
       if (roleDispose) roleToolDisposers.set(agent.id, roleDispose)
     } catch (error) {
@@ -1209,8 +1404,11 @@ export function apply(ctx, config = {}) {
     let timer = null
     let ac = null
     try {
-      const digest = digestText(st, digestChars)
-      const prompt = `[خلاصه وضعیت مهندس]\n${digest}\n\n[دستور]\nتو ناظر این کار هستی. همین الان ۳ خط تازه از افکار یا فراخوانی ابزار یا خروجی مهندس (بر اساس همان چیزی که در رابط کاربری نمایش داده می‌شود) گذشته است. یک پیام فارسی دقیق، روشن و نسبتاً کامل در ۳ تا ۵ جمله بنویس. بگو چه ابزاری اجرا شد، با چه ورودی یا هدفی، نتیجه‌اش چه بود، و الان مهندس مشغول چه کاری است. فقط از اطلاعات همین خلاصه استفاده کن؛ چیزی از خودت اضافه نکن. عدد، مسیر، نام ابزار و خروجی مهم را عیناً نقل کن. هرگز فقط بنویس SILENT؛ همیشه یک گزارش کوتاه اما دقیق بنویس.`
+      const extra = loadExtra()
+      const builtDigest = buildNarratorDigest(st, extra)
+      const digest = builtDigest.text
+      const narratorPrompt = promptFor('narrator')
+      const prompt = `[پرامت کاربر]\n${trunc(st.originalPrompt || '', extra.narratorUserPromptMaxChars)}\n\n[ورودی ناظر]\n${digest}\n\n[دستور]\n${narratorPrompt}`
       ac = new AbortController()
       const narratorOptions = roleAgentOptions(agent, 'narrator', st)
       const narratorTimeoutMsNow = roleTimeoutMs(st, 'narrator') || narratorTimeoutMs
@@ -1249,7 +1447,8 @@ export function apply(ctx, config = {}) {
       else if (text.startsWith('**راوی**')) text = text.replace(/^\*\*راوی\*\*[:\s]*/, '').trim()
       const live = loadState(sid)
       if (text && live && live.phase === 'engineer') {
-        d.narratorHistory = [...(d.narratorHistory || []), trunc(text, 1200)].slice(-5)
+        d.narratorHistory = [...(d.narratorHistory || []), trunc(text, 2000)].slice(-50)
+        d.lastSlice = trunc(builtDigest.fresh, 30000)
         st.narratorFeed = [...(st.narratorFeed || []), { id: randomUUID(), at: Date.now(), text }].slice(-50)
       }
       d.lastNarratorLogCount = triggeredLogCount
@@ -1299,19 +1498,27 @@ export function apply(ctx, config = {}) {
   function recordSecEvent(sid, kind, text, at = Date.now()) {
     const stateNow = loadState(sid)
     if (!stateNow || stateNow.schemaVersion !== SCHEMA_VERSION || !roleEnabled(stateNow, 'secretary')) return
+    if (kind !== 'user' && kind !== 'final-answer') return
     const t = String(text ?? '').trim()
     if (!t) return
-    const clipped = trunc(t, SEC_KIND_LIMITS[kind] || 1800)
+    const clipped = trunc(t, SEC_KIND_LIMITS[kind] || 4000)
     const sec = loadSec()
-    const s = sec.sessions[sid] || { pending: [], lastActivityAt: 0, lastRunAt: 0, nextSeq: 1 }
-    const last = s.pending[s.pending.length - 1]
-    if (last && last.kind === kind && last.text === clipped && (at - last.at) < 1000) return
-    if (!s.nextSeq) s.nextSeq = s.pending.length + 1
-    s.pending.push({ seq: s.nextSeq, kind, text: clipped, at })
-    s.nextSeq += 1
-    if (s.pending.length > 400) s.pending = s.pending.slice(-400)
-    const recentSince = at - 180000
-    s.activityRate = s.pending.reduce((n, e) => n + ((e.at || 0) >= recentSince ? 1 : 0), 0) / 3
+    const s = sec.sessions[sid] || { pairs: [], lastActivityAt: 0, lastRunAt: 0, nextSeq: 1 }
+    if (!Array.isArray(s.pairs)) s.pairs = []
+    if (!s.nextSeq) s.nextSeq = s.pairs.length + 1
+    if (kind === 'user') {
+      s.pairs.push({ id: randomUUID(), seq: s.nextSeq, user: clipped, at, answer: null, answeredAt: null })
+      s.nextSeq += 1
+    } else {
+      for (let i = s.pairs.length - 1; i >= 0; i--) {
+        if (s.pairs[i] && s.pairs[i].answer == null) {
+          s.pairs[i].answer = clipped
+          s.pairs[i].answeredAt = at
+          break
+        }
+      }
+    }
+    if (s.pairs.length > 500) s.pairs = s.pairs.slice(-500)
     s.lastActivityAt = at
     sec.sessions[sid] = s
     saveSec(sec)
@@ -1345,28 +1552,21 @@ export function apply(ctx, config = {}) {
     if (!agent) return
     const sec = loadSec()
     const s = sec.sessions[sid]
-    if (!s || !s.pending || !s.pending.length) return
-    const now = Date.now()
+    if (!s || !Array.isArray(s.pairs)) return
     const st = loadState(sid)
     if (!st || st.schemaVersion !== SCHEMA_VERSION || !roleEnabled(st, 'secretary')) return
-    const phaseActive = !!(st && st.phase && st.phase !== 'idle')
-    const oldestPendingAt = Number(s.pending[0] && s.pending[0].at) || now
-    if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
-    // Dynamic cadence: hot/important sessions wake sooner, quiet ones later.
-    const pendingCount = s.pending.length
-    const rate = Number(s.activityRate) || 0
-    let intervalMs = secSlowIntervalMs
-    if (pendingCount >= 28 || (phaseActive && rate >= secVeryHotRatePerMin)) intervalMs = secVeryHotIntervalMs
-    else if (pendingCount >= 12 || (phaseActive && rate >= secHotRatePerMin)) intervalMs = secHotIntervalMs
-    else if (phaseActive || pendingCount >= 4 || rate >= secNormalRatePerMin) intervalMs = secNormalIntervalMs
+    const now = Date.now()
+    const extra = loadExtra()
+    const threshold = Math.max(1, Number(extra.secretaryEveryPairs) || 20)
+    const completed = s.pairs.filter((p) => p && p.answer != null)
+    if (completed.length < threshold) return
     const lastRunAt = Number(s.lastRunAt) || 0
-    const sinceLastRun = lastRunAt ? (now - lastRunAt) : Infinity
-    const ready = (now - oldestPendingAt) >= intervalMs && sinceLastRun >= intervalMs
-    if (!ready) return
+    if (lastRunAt && (now - lastRunAt) < 60000) return
+    if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
     secRunning.add(sid)
     let ok = false
     try {
-      ok = await runSecretary(agent, sid, s)
+      ok = await runSecretary(agent, sid, s, threshold)
     } catch (error) {
       logWarn('secretary failed: ' + String(error))
     } finally {
@@ -1381,35 +1581,47 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function runSecretary(agent, sid, s) {
-    const entries = pickPacketEntries(s.pending)
-    if (!entries.length) return false
+  function parseDraftItems(rawText) {
+    let raw = String(rawText || '').trim()
+    if (!raw || /^هیچ\s*$/u.test(raw) || raw === '[]') return { ok: true, items: [] }
+    raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+    const start = raw.indexOf('[')
+    const end = raw.lastIndexOf(']')
+    if (start < 0 || end <= start) return { ok: false, error: 'secretary output was not a JSON array' }
+    try {
+      const arr = JSON.parse(raw.slice(start, end + 1))
+      if (!Array.isArray(arr)) return { ok: false, error: 'secretary output was not an array' }
+      const items = []
+      for (const item of arr) {
+        const text = String((item && (item.text ?? item.fact)) || '').trim()
+        if (!text) continue
+        const topic = String((item && item.topic) || '').trim() || 'General'
+        items.push({ topic, text })
+      }
+      return { ok: true, items }
+    } catch (error) {
+      return { ok: false, error: String(error) }
+    }
+  }
+
+  async function runSecretary(agent, sid, s, threshold) {
+    const completed = (s.pairs || []).filter((p) => p && p.answer != null)
+    const selected = []
+    let chars = 0
+    for (const p of completed) {
+      const nextLen = String(p.user || '').length + String(p.answer || '').length + 120
+      if (selected.length && chars + nextLen > secMaxChars) break
+      selected.push(p)
+      chars += nextLen
+      if (selected.length >= (threshold || 20)) break
+    }
+    if (!selected.length) return false
     const st = loadState(sid)
     const sec = loadSec()
     const current = sec.sessions[sid]
     if (!current) return false
-    const packet = trunc(packetText(sid, entries), secMaxChars)
-    const prompt = `[بستهٔ حافظه]
-${packet}
-
-[وضعیت]
-فاز فعلی: ${st && st.phase || 'idle'}
-
-[دستور]
-تو منشی حافظهٔ این سیستم Harness Tetralogy هستی. این بسته شامل پیام کاربر، کارهای مهندس (متن، فکر، فراخوانی ابزار و نتیجه) و پاسخ نهایی روان‌شناس است. همه را بررسی کن و فقط نکات پایدار را با ابزارهای حافظه ثبت یا به‌روزرسانی کن.
-
-قوانین:
-- فقط از ابزارهای جست‌وجو و ثبت حافظه استفاده کن. فایل جداگانه نساز و چیزی را با ابزار فایل ویرایش نکن.
-- پیش از ثبت هر نکتهٔ مهم، با جست‌وجوی حافظه بررسی کن که مورد تکراری یا تصمیم قبلی وجود دارد یا نه.
-- فقط چیزهای مهم و پایدار را ثبت کن: تصمیم‌های قطعی یا تغییر تصمیم، توافق‌ها و دستورهای صریح کاربر، قواعد و محدودیت‌ها، نتیجه‌های نهایی مهم، اعداد و تاریخ‌ها و مسیرهای سرنوشت‌ساز، و درس‌های تکرارشدنی.
-- کارهای ریز و روتین را ثبت نکن: ساختن یا خواندن یا ویرایش عادی فایل، اجرای دستور معمولی، تست‌های عادی، گام‌های میانی، گزارش پیشرفت کوتاه، حدس‌ها، حرف‌های نامطمئن و متن خام طولانی. اگر بسته فقط همین کارهای روتین را دارد یا تصمیم مهم تازه‌ای ندارد، فقط بنویس: هیچ
-- عدد، تاریخ، نام فایل، مسیر و نام ابزار را عیناً نقل کن؛ چیزی از خودت اضافه یا اصلاح نکن.
-- نوع و دامنهٔ حافظه را درست بده. دامنهٔ پیش‌فرض همان workspace همین گفتگو است؛ دامنهٔ global فقط برای اطلاعات مربوط به همهٔ پروژه‌ها یا وقتی کاربر صریحاً خواسته باشد.
-- اگر تصمیم یا اطلاعات قبلی عوض شده یا باطل شده، حافظهٔ قبلی را با تاریخچه باطل یا به‌روزرسانی کن و مورد تازه را ثبت کن تا تناقض نماند.
-- اگر جست‌وجو مورد مشابه یا تصمیم قبلی نشان داد، هرگز مورد دوم نساز؛ همان مورد را با شناسه‌اش به‌روزرسانی کن یا وضعیتش را عوض کن. گزینهٔ force را فقط وقتی به‌کار ببر که محتوای تازه کاملاً متفاوت است و به‌روزرسانی ممکن نیست.
-- هرگز رمز، توکن، کلید، کد خصوصی یا اطلاعات حساس ثبت نکن.
-- اگر نکتهٔ پایدار تازه‌ای نبود، فقط بنویس: هیچ
-- در پایان در حداکثر دو جمله بگو چه چیزی ثبت یا به‌روزرسانی شد؛ اگر چیزی ثبت نشد فقط بنویس: هیچ`
+    const blocks = selected.map((p, i) => `## ${i + 1}\n[پرسش کاربر]\n${p.user || ''}\n\n[پاسخ نهایی]\n${p.answer || ''}`).join('\n\n')
+    const prompt = `[بستهٔ منشی]\n${blocks}\n\n[دستور منشی]\n${promptFor('secretaryExtract')}`
     let timer = null
     try {
       const ac = new AbortController()
@@ -1440,14 +1652,21 @@ ${packet}
         return false
       }
       if (result.__error) throw result.__error
+      const parsed = parseDraftItems(textOf(result.output))
+      if (!parsed.ok) throw new Error(parsed.error)
+      const header = (agent && agent.session && agent.session.header) || {}
+      const added = memoryCore.addDrafts({
+        sessionId: sid,
+        sessionTitle: String(header.title || header.sessionTitle || ''),
+        items: parsed.items,
+      })
       const sec2 = loadSec()
       const cur = sec2.sessions[sid]
       if (!cur) return false
-      cur.pending = cur.pending.slice(entries.length)
+      const sentIds = new Set(selected.map((p) => p.id))
+      cur.pairs = (cur.pairs || []).filter((p) => !sentIds.has(p.id))
       cur.lastRunAt = Date.now()
-      const nowAfter = Date.now()
-      cur.activityRate = cur.pending.reduce((n, e) => n + ((nowAfter - (e.at || 0)) <= 180000 ? 1 : 0), 0) / 3
-      cur.lastRunSummary = trunc((textOf(result.output) || '').trim(), 400)
+      cur.lastRunSummary = `drafts +${added.added || 0}, skipped ${added.skipped || 0}`
       delete cur.lastErrorAt
       sec2.sessions[sid] = cur
       saveSec(sec2)
@@ -1482,6 +1701,8 @@ ${packet}
       phaseByAgent.clear()
       for (const dispose of memoryWriterDisposers.values()) { try { dispose?.() } catch {} }
       memoryWriterDisposers.clear()
+      for (const dispose of memoryToolDisposers) { try { dispose?.() } catch {} }
+      memoryToolDisposers.length = 0
       for (const dispose of roleToolDisposers.values()) { try { dispose?.() } catch {} }
       roleToolDisposers.clear()
       for (const rec of narratorActive.values()) {
@@ -2038,7 +2259,7 @@ ${packet}
         const x = logs[li]
         if (x.kind !== 'tool') continue
         if (callId && x.callId && x.callId !== callId) continue
-        x.ok = ok; x.out = trunc(outText, 400); x.ms = e.ms
+        x.ok = ok; x.out = trunc(outText, 6000); x.outChars = outText.length; x.ms = e.ms
         break
       }
       recordSecEvent(sid, 'engineer-result', String(p?.name || e.tool) + ' — ' + (ok ? 'موفق' : 'خطا') + '\n' + outText, event.time || Date.now())

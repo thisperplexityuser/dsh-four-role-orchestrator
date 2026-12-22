@@ -952,6 +952,223 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const MEMORY_PANEL_ID = 'harness-tetralogy-memory'
+    const ROLE_PANEL_ID = 'harness-tetralogy-role'
+    const MEMORY_API = '/api/harness-tetralogy/memory'
+
+    function uiButtonStyle(primary) {
+      return {
+        height: '26px', padding: '0 10px', borderRadius: '6px',
+        border: '0.5px solid var(--dsw-alias-border-l3, #d9dde3)',
+        background: primary ? 'var(--dsw-alias-brand-primary, #4f6ef7)' : 'transparent',
+        color: primary ? '#fff' : 'var(--dsw-alias-label-primary, #1f2328)',
+        font: 'inherit', fontSize: '11px', fontWeight: 600, cursor: 'pointer',
+      }
+    }
+    function uiInputStyle() {
+      return {
+        width: '100%', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '6px',
+        border: '0.5px solid var(--dsw-alias-border-l3, #d9dde3)',
+        background: 'var(--dsw-alias-bg-layer-1, #fff)',
+        color: 'var(--dsw-alias-label-primary, #1f2328)',
+        font: 'inherit', fontSize: '12px', lineHeight: 1.6,
+      }
+    }
+    function uiLabelStyle() {
+      return { fontSize: '11px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #5c6570)' }
+    }
+    async function memoryRequest(method, payload) {
+      const opts = { method, credentials: 'same-origin', cache: 'no-store', headers: {} }
+      if (payload) { opts.headers['content-type'] = 'application/json'; opts.body = JSON.stringify(payload) }
+      const res = await fetch(MEMORY_API, opts)
+      const json = await res.json().catch(() => ({ ok: false, error: 'invalid response' }))
+      if (!res.ok || json.ok === false) throw new Error(json.error || ('HTTP ' + res.status))
+      return json
+    }
+
+    function MemoryPanel() {
+      const [data, setData] = React.useState(null)
+      const [tab, setTab] = React.useState('notebook')
+      const [error, setError] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [editing, setEditing] = React.useState(null)
+      const [editText, setEditText] = React.useState('')
+      const [editTopic, setEditTopic] = React.useState('')
+      const load = React.useCallback(async () => {
+        try { setData(await memoryRequest('GET')); setError('') } catch (e) { setError(String(e.message || e)) }
+      }, [])
+      React.useEffect(() => { load() }, [load])
+      async function act(action, payload, keepEdit) {
+        setBusy(true)
+        try {
+          const next = await memoryRequest('POST', { action, ...payload })
+          setData(next); setError(''); if (!keepEdit) setEditing(null)
+        } catch (e) { setError(String(e.message || e)) } finally { setBusy(false) }
+      }
+      const primary = 'var(--dsw-alias-label-primary, #1f2328)'
+      const muted = 'var(--dsw-alias-label-secondary, #5c6570)'
+      const border = 'var(--dsw-alias-border-l2, #e5e7eb)'
+      const topics = (data && data.topics) || []
+      const drafts = (data && data.drafts) || []
+      const tabBtn = (id, label) => h('button', {
+        type: 'button', onClick: () => { setTab(id); setEditing(null) },
+        style: { ...uiButtonStyle(false), ...(tab === id ? { background: 'var(--dsw-alias-bg-layer-2, #f3f4f6)', fontWeight: 700 } : {}), height: '28px' },
+      }, label)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, padding: '18px 22px', color: primary, overflow: 'hidden' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', marginBottom: '10px' } },
+          h('div', null,
+            h('div', { style: { fontSize: '16px', fontWeight: 700 } }, 'Memory Tetralogy'),
+            h('div', { style: { fontSize: '11px', color: muted, marginTop: '3px' } }, (data ? `${data.factsTotal || 0} facts · ${data.draftsTotal || 0} pending drafts` : 'Loading…')),
+          ),
+          h('button', { type: 'button', onClick: load, style: uiButtonStyle(false) }, 'Refresh'),
+        ),
+        h('div', { style: { display: 'flex', gap: '6px', marginBottom: '10px' } },
+          tabBtn('notebook', 'Notebook'), tabBtn('drafts', 'Pending drafts'),
+        ),
+        error ? h('div', { style: { fontSize: '11px', color: '#d9534f', marginBottom: '8px' } }, error) : null,
+        h('div', { style: { flex: '1 1 auto', overflowY: 'auto', borderTop: '1px solid ' + border, paddingTop: '12px' } },
+          tab === 'notebook'
+            ? (topics.length === 0 ? h('div', { style: { color: muted, fontSize: '13px' } }, 'No saved facts yet.') : topics.map((group) => h('div', { key: group.topic, style: { marginBottom: '16px' } },
+              h('div', { style: { fontSize: '13px', fontWeight: 700, marginBottom: '6px' } }, group.topic + ' (' + group.facts.length + ')'),
+              group.facts.map((fact) => {
+                const isEditing = editing && editing.kind === 'fact' && editing.id === fact.id
+                return h('div', { key: fact.id, style: { border: '0.5px solid ' + border, borderRadius: '8px', padding: '9px 10px', marginBottom: '7px', background: 'var(--dsw-alias-bg-layer-1, transparent)' } },
+                  isEditing
+                    ? h(React.Fragment, null,
+                        h('input', { value: editTopic, onChange: (e) => setEditTopic(e.target.value), placeholder: 'Topic', style: { ...uiInputStyle(), marginBottom: '6px' } }),
+                        h('textarea', { value: editText, onChange: (e) => setEditText(e.target.value), rows: 4, style: { ...uiInputStyle(), resize: 'vertical', marginBottom: '6px' } }),
+                        h('div', { style: { display: 'flex', gap: '6px' } },
+                          h('button', { type: 'button', disabled: busy, onClick: () => act('updateFact', { id: fact.id, text: editText, topic: editTopic }), style: uiButtonStyle(true) }, 'Save'),
+                          h('button', { type: 'button', disabled: busy, onClick: () => setEditing(null), style: uiButtonStyle(false) }, 'Cancel'),
+                        ),
+                      )
+                    : h(React.Fragment, null,
+                        h('div', { style: { fontSize: '13px', lineHeight: 1.8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext', marginBottom: '6px' } }, fact.text),
+                        h('div', { style: { display: 'flex', gap: '6px' } },
+                          h('button', { type: 'button', disabled: busy, onClick: () => { setEditing({ kind: 'fact', id: fact.id }); setEditText(fact.text); setEditTopic(group.topic) }, style: uiButtonStyle(false) }, 'Edit'),
+                          h('button', { type: 'button', disabled: busy, onClick: () => { if (window.confirm('Delete this fact?')) act('deleteFact', { id: fact.id }) }, style: uiButtonStyle(false) }, 'Delete'),
+                        ),
+                      ),
+                )
+              })
+            )))
+            : (drafts.length === 0 ? h('div', { style: { color: muted, fontSize: '13px' } }, 'No pending drafts from any session.') : drafts.map((draft) => {
+                const isEditing = editing && editing.kind === 'draft' && editing.id === draft.id
+                return h('div', { key: draft.id, style: { border: '0.5px solid ' + border, borderRadius: '8px', padding: '9px 10px', marginBottom: '8px' } },
+                  h('div', { style: { fontSize: '10px', color: muted, marginBottom: '5px' } }, (draft.sessionTitle || draft.sessionId || 'session') + ' · ' + (draft.topic || 'General')),
+                  isEditing
+                    ? h(React.Fragment, null,
+                        h('input', { value: editTopic, onChange: (e) => setEditTopic(e.target.value), placeholder: 'Topic', style: { ...uiInputStyle(), marginBottom: '6px' } }),
+                        h('textarea', { value: editText, onChange: (e) => setEditText(e.target.value), rows: 4, style: { ...uiInputStyle(), resize: 'vertical', marginBottom: '6px' } }),
+                      )
+                    : h('div', { style: { fontSize: '13px', lineHeight: 1.8, whiteSpace: 'pre-wrap', unicodeBidi: 'plaintext', marginBottom: '6px' } }, draft.text),
+                  h('div', { style: { display: 'flex', gap: '6px' } },
+                    h('button', { type: 'button', disabled: busy, onClick: () => act('saveDraft', { id: draft.id, text: isEditing ? editText : draft.text, topic: isEditing ? editTopic : draft.topic }), style: uiButtonStyle(true) }, 'Save'),
+                    isEditing
+                      ? h('button', { type: 'button', disabled: busy, onClick: () => act('updateDraft', { id: draft.id, text: editText, topic: editTopic }, true), style: uiButtonStyle(false) }, 'Save edit')
+                      : h('button', { type: 'button', disabled: busy, onClick: () => { setEditing({ kind: 'draft', id: draft.id }); setEditText(draft.text); setEditTopic(draft.topic || 'General') }, style: uiButtonStyle(false) }, 'Edit'),
+                    h('button', { type: 'button', disabled: busy, onClick: () => act('deleteDraft', { id: draft.id }), style: uiButtonStyle(false) }, 'Delete'),
+                  ),
+                )
+              })),
+        ),
+      )
+    }
+
+    function RolePanel() {
+      const [settings, setSettings] = React.useState(null)
+      const [extra, setExtra] = React.useState(null)
+      const [roles, setRoles] = React.useState(null)
+      const [maxSteps, setMaxSteps] = React.useState(60)
+      const [error, setError] = React.useState('')
+      const [message, setMessage] = React.useState('')
+      const [saving, setSaving] = React.useState(false)
+      React.useEffect(() => {
+        fetch(SETTINGS_API, { credentials: 'same-origin', cache: 'no-store' }).then((r) => r.json()).then((j) => {
+          if (!j.ok) throw new Error(j.error || 'load failed')
+          setSettings(j); setRoles(j.roles); setMaxSteps(j.maxSteps); setExtra(j.extra || {})
+        }).catch((e) => setError(String(e.message || e)))
+      }, [])
+      function patchRole(role, patch) { setRoles((cur) => ({ ...cur, [role]: { ...(cur && cur[role] || {}), ...patch } })) }
+      function patchExtra(patch) { setExtra((cur) => ({ ...(cur || {}), ...patch })) }
+      function patchPrompt(key, value) { setExtra((cur) => ({ ...(cur || {}), prompts: { ...((cur && cur.prompts) || {}), [key]: value } })) }
+      async function post(payload, okMsg) {
+        setSaving(true); setError(''); setMessage('')
+        try {
+          const res = await fetch(SETTINGS_API, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+          const j = await res.json()
+          if (!res.ok || j.ok === false) throw new Error(j.error || ('HTTP ' + res.status))
+          if (j.roles) setRoles(j.roles); if (j.maxSteps) setMaxSteps(j.maxSteps); if (j.extra) setExtra(j.extra)
+          setMessage(j.warning || okMsg || 'Saved')
+        } catch (e) { setError(String(e.message || e)) } finally { setSaving(false) }
+      }
+      async function save() { await post({ roles, maxSteps, extra, prompts: (extra && extra.prompts) || {} }, 'Saved') }
+      async function createTask() { await post({ action: 'createReviewTask' }, 'Review task ready') }
+      const primary = 'var(--dsw-alias-label-primary, #1f2328)'
+      const muted = 'var(--dsw-alias-label-secondary, #5c6570)'
+      const border = 'var(--dsw-alias-border-l2, #e5e7eb)'
+      if (!settings || !roles || !extra) return h('div', { style: { padding: '20px', color: muted } }, error || 'Loading settings…')
+      const field = (label, input) => h('label', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px', flex: '1 1 180px' } },
+        h('span', { style: uiLabelStyle() }, label), input)
+      const numberInput = (key, value, min, max) => h('input', { type: 'number', value: value ?? '', min, max, onChange: (e) => patchExtra({ [key]: e.target.value }), style: uiInputStyle() })
+      const promptBox = (key, label, rows) => h('div', { style: { marginTop: '10px' } },
+        h('div', { style: { ...uiLabelStyle(), marginBottom: '4px' } }, label),
+        h('textarea', { value: (extra.prompts && extra.prompts[key]) || '', onChange: (e) => patchPrompt(key, e.target.value), rows: rows || 6, style: { ...uiInputStyle(), resize: 'vertical', fontFamily: 'inherit' } }),
+      )
+      const roleRow = (role, label) => h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', padding: '8px 0', borderBottom: '1px solid ' + border } },
+        h('div', { style: { width: '90px', fontWeight: 700, fontSize: '12px' } }, label),
+        role !== 'engineer' ? h('label', { style: { fontSize: '11px', display: 'flex', gap: '4px', alignItems: 'center' } },
+          h('input', { type: 'checkbox', checked: roles[role].enabled !== false, onChange: (e) => patchRole(role, { enabled: e.target.checked }) }), 'Enabled') : null,
+        h('select', { value: roles[role].reasoningEffort || '', onChange: (e) => patchRole(role, { reasoningEffort: e.target.value }), style: { ...uiInputStyle(), width: '110px' } },
+          ['', ...(settings.effortOptions || [])].map((opt) => h('option', { key: opt || 'inherit', value: opt }, opt || 'inherit')),
+        ),
+        h('input', { type: 'number', min: 0, value: roles[role].timeoutMs || 0, onChange: (e) => patchRole(role, { timeoutMs: Number(e.target.value) }), style: { ...uiInputStyle(), width: '110px' }, title: 'Timeout ms' }),
+      )
+      return h('div', { style: { height: '100%', overflowY: 'auto', padding: '18px 22px', color: primary } },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' } },
+          h('div', { style: { fontSize: '16px', fontWeight: 700 } }, 'Role Tetralogy'),
+          h('div', { style: { display: 'flex', gap: '6px' } },
+            h('button', { type: 'button', onClick: save, disabled: saving, style: uiButtonStyle(true) }, saving ? 'Saving…' : 'Save'),
+            h('button', { type: 'button', onClick: createTask, disabled: saving, style: uiButtonStyle(false) }, 'Create memory review task'),
+          ),
+        ),
+        error ? h('div', { style: { fontSize: '11px', color: '#d9534f', marginBottom: '8px' } }, error) : null,
+        message ? h('div', { style: { fontSize: '11px', color: '#2e8b57', marginBottom: '8px' } }, message) : null,
+        h('div', { style: { fontSize: '12px', fontWeight: 700, marginTop: '8px' } }, 'Roles'),
+        roleRow('engineer', 'Engineer'), roleRow('shrink', 'Shrink'), roleRow('narrator', 'Narrator'), roleRow('secretary', 'Secretary'),
+        h('div', { style: { marginTop: '8px' } }, field('Engineer max steps (' + (settings.maxStepsLimits ? settings.maxStepsLimits.min + '–' + settings.maxStepsLimits.max : '') + ')', h('input', { type: 'number', value: maxSteps, onChange: (e) => setMaxSteps(Number(e.target.value)), style: { ...uiInputStyle(), width: '120px' } }))),
+        h('div', { style: { fontSize: '12px', fontWeight: 700, marginTop: '18px' } }, 'Narrator caps and continuity'),
+        h('div', { style: { display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px' } },
+          field('Tool output cap (chars)', numberInput('narratorToolOutputMaxChars', extra.narratorToolOutputMaxChars, 200, 60000)),
+          field('Previous answers (-1 = all)', numberInput('narratorPreviousAnswers', extra.narratorPreviousAnswers, -1, 50)),
+          field('Previous-slice overlap %', numberInput('narratorPreviousOverlapPercent', extra.narratorPreviousOverlapPercent, 0, 100)),
+          field('Or overlap chars (0 = use %)', numberInput('narratorPreviousOverlapChars', extra.narratorPreviousOverlapChars, 0, 200000)),
+          field('User prompt max chars', numberInput('narratorUserPromptMaxChars', extra.narratorUserPromptMaxChars, 500, 100000)),
+          field('Digest max chars', numberInput('narratorDigestChars', extra.narratorDigestChars, 1000, 200000)),
+        ),
+        h('div', { style: { fontSize: '12px', fontWeight: 700, marginTop: '18px' } }, 'Secretary and review task'),
+        h('div', { style: { display: 'flex', gap: '10px', flexWrap: 'wrap', marginTop: '6px' } },
+          field('Wake secretary every N Q/A pairs', numberInput('secretaryEveryPairs', extra.secretaryEveryPairs, 1, 200)),
+          field('Review time (HH:MM:SS)', h('input', { value: extra.reviewTime || '', onChange: (e) => patchExtra({ reviewTime: e.target.value }), style: { ...uiInputStyle(), width: '120px' } })),
+          field('Review timezone', h('input', { value: extra.reviewTimeZone || '', onChange: (e) => patchExtra({ reviewTimeZone: e.target.value }), style: { ...uiInputStyle(), width: '140px' } })),
+        ),
+        extra.scheduleTaskId ? h('div', { style: { fontSize: '11px', color: muted, marginTop: '4px' } }, 'Review task id: ' + extra.scheduleTaskId) : null,
+        h('div', { style: { fontSize: '12px', fontWeight: 700, marginTop: '18px' } }, 'System prompts'),
+        promptBox('engineer', 'Engineer system prompt', 8),
+        promptBox('shrink', 'Shrink system prompt', 6),
+        promptBox('narrator', 'Narrator system prompt', 5),
+        promptBox('secretaryExtract', 'Secretary extraction prompt', 6),
+        promptBox('secretaryReview', 'Secretary review automation prompt', 6),
+      )
+    }
+
+    const SafeMemoryPanel = safe(MemoryPanel)
+    const SafeRolePanel = safe(RolePanel)
+    function MemoryNavIcon(owner) { return h('span', { style: { fontSize: ((owner && owner.size) || 16) + 'px', fontWeight: 700, lineHeight: 1 } }, 'M') }
+    function RoleNavIcon(owner) { return h('span', { style: { fontSize: ((owner && owner.size) || 16) + 'px', fontWeight: 700, lineHeight: 1 } }, 'R') }
+    const SafeMemoryNavIcon = safe(MemoryNavIcon)
+    const SafeRoleNavIcon = safe(RoleNavIcon)
+
     const SafeNarratorPanel = safe(NarratorPanel)
     const SafeNarratorToggle = safe(NarratorToggle)
     const SafeRoleSettingsButton = safe(RoleSettingsButton)
@@ -1055,6 +1272,39 @@ window.__ModuleLoader__.load({
           }),
         }, SafeRoleSettingsButton)),
         'harness-tetralogy: role settings header',
+      )
+
+      ctx.effect(
+        () => ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: MEMORY_PANEL_ID,
+        }, SafeMemoryPanel)),
+        'harness-tetralogy: Memory Tetralogy page',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: MEMORY_PANEL_ID,
+          order: 12,
+          label: () => 'Memory Tetralogy',
+        }, SafeMemoryNavIcon)),
+        'harness-tetralogy: Memory Tetralogy sidebar entry',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main',
+          key: ROLE_PANEL_ID,
+        }, SafeRolePanel)),
+        'harness-tetralogy: Role Tetralogy page',
+      )
+      ctx.effect(
+        () => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist',
+          id: ROLE_PANEL_ID,
+          order: 13,
+          label: () => 'Role Tetralogy',
+        }, SafeRoleNavIcon)),
+        'harness-tetralogy: Role Tetralogy sidebar entry',
       )
 
       ctx.effect(

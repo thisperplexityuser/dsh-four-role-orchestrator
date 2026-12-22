@@ -53,7 +53,7 @@ assert(captured && captured.messages.some((m) => m.id === 'narr-user'), 'narrato
 assert(captured && !captured.messages.some((m) => m.role === 'developer' && m.source && m.source.kind === 'tool-registry'), 'narrator tool-registry message survived')
 
 // Secretary: only memory tools, no CUA and no AnySearch extras.
-const memoryTools = ['memory_search', 'memory_snapshot', 'memory_health', 'memory_source', 'memory_save', 'memory_forget', 'memory_confirm', 'memory_promote', 'memory_scan']
+const memoryTools = ['memory_search', 'memory_read_topic']
 agentsById.set('sec-session', fakeAgent('sec-session', 'secretary'))
 captured = null
 nextCalls = 0
@@ -70,7 +70,7 @@ await llmStream({
 assert(nextCalls === 0, 'secretary request should be filtered, not passed through')
 assert(captured && Array.isArray(captured.tools), 'secretary tools missing')
 assert(captured && captured.tools.every((tool) => memoryTools.includes(tool.name)), 'secretary receives a non-memory tool')
-assert(captured && memoryTools.every((name) => captured.tools.some((tool) => tool.name === name)), 'secretary lost a memory tool')
+assert(captured && captured.tools.length === memoryTools.length, 'secretary should receive only the two read-only memory tools')
 assert(captured && !Object.prototype.hasOwnProperty.call(captured, 'toolHistory'), 'secretary still receives toolHistory')
 assert(captured && !captured.messages.some((m) => m.role === 'developer' && m.source && m.source.kind === 'tool-registry'), 'secretary tool-registry message survived')
 

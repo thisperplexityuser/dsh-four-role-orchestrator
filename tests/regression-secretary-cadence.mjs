@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ht-secretary-cadence-'))
-process.env.FOUR_ROLE_STATE_DIR = root
+const memoryRoot = path.join(root, 'memory')
+process.env.FOUR_ROLE_STATE_DIR = path.join(root, 'state')
+process.env.FOUR_ROLE_MEMORY_DIR = memoryRoot
 let tick = null
 const realSetInterval = globalThis.setInterval
 globalThis.setInterval = (fn, ms) => {
@@ -26,13 +28,14 @@ const ctx = {
       activations.push(opts)
       return {
         childId: 'child-' + activations.length,
-        result: Promise.resolve({ output: [{ type: 'text', text: 'هیچ' }] }),
+        result: Promise.resolve({ output: [{ type: 'text', text: '[{"topic":"Rules","text":"The user prefers short answers."}]' }] }),
         dispose() {},
       }
     },
   },
   approval: { setPolicy() {} },
   llm: { async stream() {} },
+  tools: { register() { return () => {} } },
 }
 mod.apply(ctx, {})
 const failures = []
@@ -41,25 +44,21 @@ assert(typeof tick === 'function', 'tick timer was not captured')
 
 const sid = 'sid-secretary-cadence'
 const now = Date.now()
-const entries = Array.from({ length: 130 }, (_, i) => ({
+fs.mkdirSync(path.join(root, 'state'), { recursive: true })
+const pairs = Array.from({ length: 19 }, (_, i) => ({
+  id: 'pair-' + i,
   seq: i + 1,
-  kind: 'engineer-result',
-  text: 'نتیجهٔ آزمون ' + (i + 1) + ' ' + 'x'.repeat(780),
-  at: now - 60 * 60 * 1000,
+  user: 'Question ' + (i + 1),
+  at: now - 3600000,
+  answer: 'Final answer ' + (i + 1),
+  answeredAt: now - 3500000,
 }))
-fs.writeFileSync(path.join(root, 'secretary-state.json'), JSON.stringify({
+fs.writeFileSync(path.join(root, 'state', 'secretary-state.json'), JSON.stringify({
   sessions: {
-    [sid]: {
-      pending: entries,
-      lastActivityAt: now,
-      lastRunAt: now - 21 * 60 * 1000,
-      nextSeq: 131,
-      activityRate: 20,
-      lastRunSummary: 'هیچ',
-    },
+    [sid]: { pairs, lastActivityAt: now, lastRunAt: 0, nextSeq: 20, lastRunSummary: '' },
   },
 }, null, 2))
-fs.writeFileSync(path.join(root, sid + '.json'), JSON.stringify({
+fs.writeFileSync(path.join(root, 'state', sid + '.json'), JSON.stringify({
   schemaVersion: 2,
   userSessionId: sid,
   phase: 'idle',
@@ -67,44 +66,40 @@ fs.writeFileSync(path.join(root, sid + '.json'), JSON.stringify({
   roleSettings: {},
   digest: { stepCount: 0, tokens: 0, logs: [], steps: [] },
 }, null, 2))
-agents.set(sid, {
-  id: sid,
-  status: 'idle',
-  session: { header: { agentPreset: 'four-role-main', cwd: root } },
-})
+agents.set(sid, { id: sid, status: 'idle', session: { header: { agentPreset: 'four-role-main', cwd: root } } })
 
-// Populate the plugin's state cache without triggering an engineer turn.
 const llmStream = handlers.get('llm/stream')
 assert(typeof llmStream === 'function', 'llm/stream handler missing')
 llmStream({ sessionId: sid, messages: [] }, () => ({ kind: 'next' }))
 
+// 19 completed pairs: no wake yet.
+tick()
+await new Promise((resolve) => setTimeout(resolve, 100))
+assert(activations.length === 0, 'secretary woke before 20 Q/A pairs')
+
+// Add the 20th completed pair: exactly one wake.
+const statePath = path.join(root, 'state', 'secretary-state.json')
+const sec = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+sec.sessions[sid].pairs.push({ id: 'pair-20', seq: 20, user: 'Question 20', at: now, answer: 'Final answer 20', answeredAt: now })
+fs.writeFileSync(statePath, JSON.stringify(sec, null, 2))
 tick()
 await new Promise((resolve) => setTimeout(resolve, 150))
-assert(activations.length === 1, 'first secretary wake did not start')
+assert(activations.length === 1, 'secretary did not wake at 20 Q/A pairs')
 const packet = activations[0]?.prompt?.[0]?.text || ''
-assert(packet.length > 40000, 'secretary packet stayed under the old 12000-char cap')
-assert(packet.length <= 65000, 'secretary packet exceeded the new 60000-char budget')
-const body = packet.split('[وضعیت]')[0]
-const sectionCount = (body.match(/^## /gm) || []).length
-assert(sectionCount > 28, 'large packet did not batch enough entries')
-const afterFirst = JSON.parse(fs.readFileSync(path.join(root, 'secretary-state.json'), 'utf8')).sessions[sid]
-assert(afterFirst.pending.length > 0 && afterFirst.pending.length < 100, 'large packet did not leave the expected backlog')
-assert(afterFirst.lastRunAt >= now, 'lastRunAt was not updated after the first run')
+assert(packet.includes('Question 1') && packet.includes('Final answer 20'), 'packet does not contain the 20 pairs')
+assert(packet.includes('JSON'), 'extraction prompt is missing JSON instructions')
+assert(packet.length <= 65000, 'secretary packet exceeded the char budget')
+const after = JSON.parse(fs.readFileSync(statePath, 'utf8')).sessions[sid]
+assert((after.pairs || []).length === 0, 'sent pairs were not removed from the queue')
+assert(after.lastRunAt > 0, 'lastRunAt was not updated')
+const mem = JSON.parse(fs.readFileSync(path.join(memoryRoot, 'drafts.json'), 'utf8'))
+assert(Array.isArray(mem.drafts) && mem.drafts.length === 1, 'secretary result did not become a pending draft')
+assert(mem.drafts[0].text === 'The user prefers short answers.', 'wrong draft text')
 
-// Leftover old entries must not trigger an immediate second wake before the interval.
+// With empty queue, no second wake.
 tick()
-await new Promise((resolve) => setTimeout(resolve, 150))
-assert(activations.length === 1, 'secretary woke again before the minimum interval')
-assert(afterFirst.pending[0]?.at < now - 60 * 60 * 1000 + 1000, 'test lost its old pending backlog')
-
-// After the interval, the leftover backlog must be processed in another large packet.
-const recent = JSON.parse(fs.readFileSync(path.join(root, 'secretary-state.json'), 'utf8'))
-recent.sessions[sid].lastRunAt = Date.now() - 21 * 60 * 1000
-fs.writeFileSync(path.join(root, 'secretary-state.json'), JSON.stringify(recent, null, 2))
-tick()
-await new Promise((resolve) => setTimeout(resolve, 150))
-assert(activations.length === 2, 'secretary did not wake after the interval elapsed')
-assert(afterFirst.pending.length >= 10, 'not enough backlog remained for the second wake test')
+await new Promise((resolve) => setTimeout(resolve, 100))
+assert(activations.length === 1, 'secretary woke again without enough pairs')
 
 globalThis.setInterval = realSetInterval
 fs.rmSync(root, { recursive: true, force: true })
