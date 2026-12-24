@@ -433,6 +433,9 @@ window.__ModuleLoader__.load({
       const [maxStepsLimits, setMaxStepsLimits] = React.useState({ min: 1, max: 1000 })
       const [maxStepsSaving, setMaxStepsSaving] = React.useState(false)
       const [maxStepsSaved, setMaxStepsSaved] = React.useState(false)
+      const [waking, setWaking] = React.useState(false)
+      const [wakeStatus, setWakeStatus] = React.useState('')
+      const [wakeFailed, setWakeFailed] = React.useState(false)
       const maxStepsTimer = React.useRef(null)
       const [loading, setLoading] = React.useState(false)
       const [saving, setSaving] = React.useState(false)
@@ -459,6 +462,8 @@ window.__ModuleLoader__.load({
         setError('')
         setSaved(false)
         setMaxStepsSaved(false)
+        setWakeStatus('')
+        setWakeFailed(false)
         fetchRoleSettings(sessionId).then((data) => {
           if (cancelled) return
           if (data && data.ok) {
@@ -541,6 +546,39 @@ window.__ModuleLoader__.load({
           maxStepsTimer.current = null
           commitMaxSteps(raw)
         }, 450)
+      }
+
+      const wakeSecretaryNow = async () => {
+        if (!sessionId || waking) return
+        setWaking(true)
+        setWakeStatus('')
+        setWakeFailed(false)
+        setError('')
+        try {
+          const res = await fetch(SECRETARY_API, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, action: 'wake' }),
+          })
+          let data = null
+          try { data = await res.json() } catch {}
+          if (!res.ok || !data || data.ok === false) {
+            throw new Error((data && data.error) || ('HTTP ' + res.status))
+          }
+          if (data.woke === false) {
+            setWakeStatus(data.reason === 'no-pending' ? 'Nothing new to read.' : 'Secretary checked; nothing new.')
+          } else {
+            const bits = ['Read ' + Number(data.processedPairs || 0) + ' Q/A', 'new drafts ' + Number(data.draftsAdded || 0)]
+            if (Number(data.draftsSkipped || 0)) bits.push('duplicates ' + Number(data.draftsSkipped || 0))
+            if (Number(data.waitingForAnswer || 0)) bits.push(Number(data.waitingForAnswer) + ' waiting reply')
+            setWakeStatus(bits.join(' · '))
+          }
+        } catch (e) {
+          setWakeFailed(true)
+          setWakeStatus(String((e && e.message) || e))
+        } finally {
+          setWaking(false)
+        }
       }
 
       const updateRole = (role, patch) => {
@@ -677,6 +715,26 @@ window.__ModuleLoader__.load({
               ),
               h('div', { style: { fontSize: '10px', color: muted, marginTop: '4px', lineHeight: 1.5 } },
                 'Applies to this chat immediately; lowering below the current step count stops the engineer.'),
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px', flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600 } }, 'Secretary'),
+                h('button', {
+                  type: 'button',
+                  'data-four-role-secretary-wake': '',
+                  title: 'Wake the secretary now and read every unread prompt and answer in this session',
+                  disabled: waking || saving || loading || !roles,
+                  onClick: wakeSecretaryNow,
+                  style: {
+                    height: '26px', padding: '0 12px', borderRadius: '6px',
+                    border: '0.5px solid ' + border, background: 'transparent', color: primary,
+                    font: 'inherit', fontSize: '11px', fontWeight: 600,
+                    cursor: waking || saving || loading || !roles ? 'default' : 'pointer',
+                    opacity: waking || saving || loading || !roles ? 0.6 : 1,
+                  },
+                }, waking ? 'Waking…' : 'Wake Up'),
+                wakeStatus ? h('span', { style: { fontSize: '10px', color: wakeFailed ? '#d9534f' : '#2e8b57', lineHeight: 1.5, flex: '1 1 120px' } }, wakeStatus) : null,
+              ),
             ),
             ROLE_ROWS.map((row) => {
             const value = Object.assign({ enabled: true, reasoningEffort: 'medium', timeoutMs: 0 }, (roles[row.key] || {}))

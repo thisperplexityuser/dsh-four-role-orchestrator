@@ -1136,10 +1136,7 @@ export function apply(ctx, config = {}) {
     const dr = memoryCore.listDrafts()
     return { ...extraFields, ok: true, topics: nb.topics, drafts: dr.drafts, factsTotal: nb.total, draftsTotal: dr.total }
   }
-  function secretarySnapshot(request) {
-    let sid = ''
-    try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
-    if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return { ok: false, error: 'invalid sessionId' }
+  function secretarySnapshotFor(sid) {
     const all = memoryCore.listDrafts().drafts
     const drafts = all
       .filter((d) => d && d.sessionId === sid)
@@ -1160,14 +1157,39 @@ export function apply(ctx, config = {}) {
       updatedAt: Date.now(),
     }
   }
+  function secretarySnapshot(request) {
+    let sid = ''
+    try { sid = new URL(request.url).searchParams.get('sessionId') || '' } catch {}
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return { ok: false, error: 'invalid sessionId' }
+    return secretarySnapshotFor(sid)
+  }
   try {
     ctx.effect(() => ctx.connection.fetch.register({
       path: '/api/harness-tetralogy/secretary',
-      methods: ['GET', 'HEAD'],
+      methods: ['GET', 'HEAD', 'POST'],
       requestBody: 'buffered',
-      fetch: (request) => {
+      fetch: async (request) => {
         const headers = { 'cache-control': 'no-store' }
         try {
+          if (request.method === 'POST') {
+            let body = null
+            try { body = await request.json() } catch { return Response.json({ ok: false, error: 'invalid json' }, { status: 400, headers }) }
+            const sid = String(body && body.sessionId || '')
+            if (!/^[A-Za-z0-9._-]{1,200}$/.test(sid)) return Response.json({ ok: false, error: 'invalid sessionId' }, { status: 400, headers })
+            if (String(body && body.action || '') !== 'wake') return Response.json({ ok: false, error: 'unknown action' }, { status: 400, headers })
+            const agent = ctx.agents.get(sid)
+            const st = loadState(sid)
+            const isFourRole = !!(agent && isMain(agent)) || !!(st && st.schemaVersion === SCHEMA_VERSION && st.preset === MAIN_PRESET)
+            if (!isFourRole || !st || st.schemaVersion !== SCHEMA_VERSION) {
+              return Response.json({ ok: false, error: 'not a Harness Tetralogy session' }, { status: 404, headers })
+            }
+            const result = await wakeSecretaryNow(sid)
+            if (!result.ok) {
+              const status = result.reason === 'busy' || result.reason === 'no-agent' ? 409 : 400
+              return Response.json({ ...result, snapshot: secretarySnapshotFor(sid) }, { status, headers })
+            }
+            return Response.json({ ok: true, ...result, snapshot: secretarySnapshotFor(sid) }, { headers })
+          }
           const payload = secretarySnapshot(request)
           if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
           if (!payload.ok) return Response.json({ ok: false, error: payload.error }, { status: 400, headers })
@@ -1625,20 +1647,98 @@ export function apply(ctx, config = {}) {
     if (lastRunAt && (now - lastRunAt) < 60000) return
     if (s.lastErrorAt && (now - s.lastErrorAt) < secRetryMs) return
     secRunning.add(sid)
-    let ok = false
+    let result = null
     try {
-      ok = await runSecretary(agent, sid, s, threshold)
+      result = await runSecretary(agent, sid, s, threshold)
     } catch (error) {
       logWarn('secretary failed: ' + String(error))
     } finally {
       secRunning.delete(sid)
     }
+    const ok = !!(result && result.ok)
     if (!ok) {
       try {
         const sec2 = loadSec()
         const cur = sec2.sessions[sid]
         if (cur) { cur.lastErrorAt = Date.now(); saveSec(sec2) }
       } catch (error) { logWarn('secretary error mark: ' + String(error)) }
+    }
+  }
+
+  // Manual wake from the session settings popup: ignore the cadence threshold,
+  // the 60-second cooldown, and read every unread completed Q/A pair in batches.
+  async function wakeSecretaryNow(sid) {
+    if (secRunning.has(sid)) return { ok: false, reason: 'busy', error: 'Secretary is already running for this session' }
+    const agent = ctx.agents.get(sid)
+    if (!agent) return { ok: false, reason: 'no-agent', error: 'Session agent is not available' }
+    const st = loadState(sid)
+    const isFourRole = isMain(agent) || !!(st && st.schemaVersion === SCHEMA_VERSION && st.preset === MAIN_PRESET)
+    if (!st || st.schemaVersion !== SCHEMA_VERSION || !isFourRole) {
+      return { ok: false, reason: 'not-four-role', error: 'Not a Harness Tetralogy session' }
+    }
+    if (!roleEnabled(st, 'secretary')) {
+      return { ok: false, reason: 'disabled', error: 'Secretary is disabled for this session' }
+    }
+    const sec0 = loadSec()
+    const s0 = sec0.sessions[sid]
+    const pending0 = s0 && Array.isArray(s0.pairs) ? s0.pairs.filter((p) => p && p.answer != null) : []
+    const waiting0 = s0 && Array.isArray(s0.pairs) ? s0.pairs.filter((p) => p && p.answer == null).length : 0
+    if (!pending0.length) {
+      return { ok: true, woke: false, reason: 'no-pending', processedPairs: 0, batches: 0, draftsAdded: 0, draftsSkipped: 0, pendingPairs: 0, waitingForAnswer: waiting0 }
+    }
+    secRunning.add(sid)
+    let batches = 0
+    let processedPairs = 0
+    let draftsAdded = 0
+    let draftsSkipped = 0
+    try {
+      while (true) {
+        const sec = loadSec()
+        const s = sec.sessions[sid]
+        const pending = s && Array.isArray(s.pairs) ? s.pairs.filter((p) => p && p.answer != null) : []
+        if (!pending.length) break
+        const result = await runSecretary(agent, sid, s, Infinity)
+        if (!result || !result.ok) {
+          return {
+            ok: false,
+            reason: 'run-failed',
+            error: (result && result.error) || 'Secretary run failed',
+            processedPairs, batches, draftsAdded, draftsSkipped,
+            pendingPairs: pending.length,
+            waitingForAnswer: waiting0,
+          }
+        }
+        batches += 1
+        processedPairs += Number(result.sent || 0)
+        draftsAdded += Number(result.added || 0)
+        draftsSkipped += Number(result.skipped || 0)
+        if (!Number(result.sent || 0)) break
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        reason: 'run-failed',
+        error: String((error && error.message) || error),
+        processedPairs, batches, draftsAdded, draftsSkipped,
+        waitingForAnswer: waiting0,
+      }
+    } finally {
+      secRunning.delete(sid)
+    }
+    const secFinal = loadSec()
+    const cur = secFinal.sessions[sid]
+    if (cur) {
+      cur.lastRunSummary = `manual wake: ${processedPairs} Q/A, drafts +${draftsAdded}, skipped ${draftsSkipped}`
+      saveSec(secFinal)
+    }
+    const remaining = cur && Array.isArray(cur.pairs) ? cur.pairs.filter((p) => p && p.answer != null).length : 0
+    const waiting = cur && Array.isArray(cur.pairs) ? cur.pairs.filter((p) => p && p.answer == null).length : 0
+    return {
+      ok: true,
+      woke: true,
+      processedPairs, batches, draftsAdded, draftsSkipped,
+      pendingPairs: remaining,
+      waitingForAnswer: waiting,
     }
   }
 
@@ -1669,18 +1769,19 @@ export function apply(ctx, config = {}) {
     const completed = (s.pairs || []).filter((p) => p && p.answer != null)
     const selected = []
     let chars = 0
+    const maxPairs = Number.isFinite(Number(threshold)) && Number(threshold) > 0 ? Number(threshold) : Infinity
     for (const p of completed) {
       const nextLen = String(p.user || '').length + String(p.answer || '').length + 120
       if (selected.length && chars + nextLen > secMaxChars) break
       selected.push(p)
       chars += nextLen
-      if (selected.length >= (threshold || 20)) break
+      if (selected.length >= maxPairs) break
     }
-    if (!selected.length) return false
+    if (!selected.length) return { ok: false, error: 'no completed pairs selected' }
     const st = loadState(sid)
     const sec = loadSec()
     const current = sec.sessions[sid]
-    if (!current) return false
+    if (!current) return { ok: false, error: 'secretary state missing' }
     const blocks = selected.map((p, i) => `## ${i + 1}\n[پرسش کاربر]\n${p.user || ''}\n\n[پاسخ نهایی]\n${p.answer || ''}`).join('\n\n')
     const prompt = `[بستهٔ منشی]\n${blocks}\n\n[دستور منشی]\n${promptFor('secretaryExtract')}`
     let timer = null
@@ -1710,7 +1811,7 @@ export function apply(ctx, config = {}) {
       const result = await Promise.race([resultPromise, timeoutPromise])
       if (!result || result.__timeout) {
         try { activation.dispose?.() } catch {}
-        return false
+        return { ok: false, error: 'secretary timeout' }
       }
       if (result.__error) throw result.__error
       const parsed = parseDraftItems(textOf(result.output))
@@ -1723,7 +1824,7 @@ export function apply(ctx, config = {}) {
       })
       const sec2 = loadSec()
       const cur = sec2.sessions[sid]
-      if (!cur) return false
+      if (!cur) return { ok: false, error: 'secretary state missing' }
       const sentIds = new Set(selected.map((p) => p.id))
       cur.pairs = (cur.pairs || []).filter((p) => !sentIds.has(p.id))
       cur.lastRunAt = Date.now()
@@ -1731,7 +1832,7 @@ export function apply(ctx, config = {}) {
       delete cur.lastErrorAt
       sec2.sessions[sid] = cur
       saveSec(sec2)
-      return true
+      return { ok: true, sent: selected.length, added: Number(added.added || 0), skipped: Number(added.skipped || 0) }
     } finally {
       if (timer) clearTimeout(timer)
     }

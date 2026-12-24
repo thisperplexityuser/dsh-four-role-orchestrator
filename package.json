@@ -1,6 +1,6 @@
 {
   "name": "harness-tetralogy",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Harness Tetralogy — engineer, Clinical Shrink, Snitch narrator, and memory curator secretary with a self-owned read-only notebook.",
   "type": "module",
   "main": "./index.mjs",
@@ -22,7 +22,7 @@
     "dsh": ">=0.3.0-rc.3 <0.4.0-0"
   },
   "scripts": {
-    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs && node tests/regression-tetralogy.mjs && node tests/regression-role-requests.mjs && node tests/regression-plugin-settings.mjs && node tests/regression-latency.mjs && node tests/regression-shrink-parallel.mjs && node tests/regression-hmr-cleanup.mjs && node tests/regression-secretary-cadence.mjs && node tests/regression-narrator-caps.mjs && node tests/regression-memory-core.mjs"
+    "test": "node tests/regression-shrink-tools.mjs && node tests/regression-state-dir.mjs && node tests/regression-tetralogy.mjs && node tests/regression-role-requests.mjs && node tests/regression-plugin-settings.mjs && node tests/regression-latency.mjs && node tests/regression-shrink-parallel.mjs && node tests/regression-hmr-cleanup.mjs && node tests/regression-secretary-cadence.mjs && node tests/regression-secretary-wake.mjs && node tests/regression-narrator-caps.mjs && node tests/regression-memory-core.mjs"
   },
   "dsh": {
     "bundle": {
